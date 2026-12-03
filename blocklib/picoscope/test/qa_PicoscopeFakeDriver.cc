@@ -502,6 +502,37 @@ const boost::ut::suite<"fake driver: Picoscope block lifecycle"> lifecycleTests 
     using namespace boost::ut;
     const gr::property_map kStreamingSettings{{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B", "D"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}};
 
+    "two wrappers on one PicoScope share its open, and the second acquisition is refused with a clear error"_test = [] {
+        fakeDevice().reset();
+        PicoscopeWrapper<Fake4000a> first("", false);
+        PicoscopeWrapper<Fake4000a> second("", false);
+        expect(eq(fakeDevice().callCount("openUnitAsync"), 1UZ)) << "opened twice: the driver refuses a second open of a unit in use";
+        const auto firstPoll  = first.poll();
+        const auto secondPoll = second.poll();
+        expect(firstPoll.has_value()) << "the first acquisition holds the unit";
+        expect(!secondPoll.has_value() && secondPoll.error().getDescription().contains("already acquiring")) << "the second acquisition was not refused";
+    };
+
+    "a PicoScope closes when the last block holding it goes, not before"_test = [] {
+        fakeDevice().reset();
+        std::optional<PicoscopeWrapper<Fake4000a>> first(std::in_place, "", false);
+        std::optional<PicoscopeWrapper<Fake4000a>> second(std::in_place, "", false);
+        expect(first->poll().has_value() && first->ready()) << fatal;
+        first.reset();
+        expect(eq(fakeDevice().callCount("closeUnit"), 0UZ)) << "closed while another block holds it";
+        second.reset();
+        expect(eq(fakeDevice().callCount("closeUnit"), 1UZ)) << "not closed by its last holder";
+    };
+
+    "a wrapper destroyed before its open completed closes nothing"_test = [] {
+        fakeDevice().reset({.openProgressPolls = 1000UZ}); // the open never completes within the test
+        {
+            PicoscopeWrapper<Fake4000a> scope("", false);
+            std::ignore = scope.poll();
+        }
+        expect(eq(fakeDevice().callCount("closeUnit"), 0UZ)) << "closed a handle the driver never returned (with two units, possibly another unit's)";
+    };
+
     "a streaming block that ran and stopped is destroyed without calling into the closed driver"_test = [&] {
         fakeDevice().reset({.streamingChunks = {1000UZ}});
         {
