@@ -293,6 +293,14 @@ struct BlockHarness {
     }
 };
 
+/// consumes the messages `port` holds: `true` if one is an error from `endpoint` (a bare function name, as GR4's blocks give it) whose text contains `text`
+[[nodiscard]] bool receivedError(gr::MsgPortIn& port, std::string_view endpoint, std::string_view text) {
+    auto       messages = port.streamReader().get(port.streamReader().available());
+    const bool found    = std::ranges::any_of(messages, [&](const gr::Message& message) { return !message.data.has_value() && message.endpoint == endpoint && message.data.error().message.contains(text); });
+    std::ignore         = messages.consume(messages.size());
+    return found;
+}
+
 [[nodiscard]] bool hasSampleRateTag(const BulkTagSink<std::int16_t>& sink, std::size_t index, float sampleRate) {
     return std::ranges::any_of(sink._tags, [&](const auto& tag) { return tag.index == index && tag.map.contains(gr::tag::kSampleRate) && tag.map.template value_or<float>(gr::tag::kSampleRate, 0.f) == sampleRate; });
 }
@@ -950,6 +958,56 @@ const boost::ut::suite<"simulated driver: Picoscope block sample rate"> sampleRa
         expect(harness.awaitSamples(0UZ, static_cast<std::size_t>(harness.sinks[0]->_nSamplesProduced) + 5000UZ)) << "the acquisition stopped" << fatal;
         harness.stop();
         expect(eq(simulatedDevice().callCount("runStreaming"), 1UZ)) << "restarted for a setting the device does not use";
+        const auto renamed = std::ranges::any_of(harness.sinks[0]->_tags, [](const auto& tag) { return tag.map.template value_or<std::string>(gr::tag::kSignalName, std::string{}) == "beam current"; });
+        expect(renamed) << "the signal info carries the new name (was: kept the old one until a restart)";
+    };
+
+    "streaming inverts the digital word when digital_port_invert_output is set, as rapid block does"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}, .digitalSignal = [](std::uint64_t, std::uint64_t index) { return static_cast<std::uint16_t>(index); }});
+        BlockHarness<std::int16_t, Simulated3000a> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, {"digital_port_enable", true}, {"digital_port_invert_output", true}});
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return harness.digitalSink->_nSamplesProduced >= 1000U; })) << "no digital samples" << fatal;
+        harness.stop();
+        const auto& words = harness.digitalSink->_samples;
+        expect(eq(words[0], std::uint16_t{0xFFFF})) << "word 0, inverted";
+        expect(std::ranges::all_of(std::views::iota(1UZ, 1000UZ), [&](std::size_t k) { return static_cast<std::uint16_t>(words[k] + 1U) == words[k - 1]; })) << std::format("inverted counter descends: {} {} {}", words[0], words[1], words[2]);
+    };
+
+    "channels added while streaming: the held samples of the old channels are discarded, both channels stream on"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 50'000UZ)) << "no samples" << fatal;
+        std::ignore = harness.picoscope->settings().set({{"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}});
+        std::ignore = harness.picoscope->settings().activateContext();
+        expect(harness.awaitSamples(1UZ, 10'000UZ)) << "B does not stream" << fatal; // before: the flush copied B's held samples, which do not exist
+        harness.stop();
+        expect(ge(simulatedDevice().callCount("runStreaming"), 2UZ)) << "restarted for the new channel";
+    };
+
+    "a channel_ids entry the model lacks is reported and nothing is acquired, until the channels are valid"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A", "b"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}}); // ids are upper case
+        gr::MsgPortIn              fromScheduler;
+        expect(harness.scheduler.msgOut.connect(fromScheduler).has_value()) << fatal;
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return receivedError(fromScheduler, "configureDevice()", "Invalid channel name: b"); })) << "the invalid id is not reported" << fatal;
+        expect(eq(simulatedDevice().callCount("runStreaming"), 0UZ)) << "acquired with an invalid channel";
+        std::ignore = harness.picoscope->settings().set({{"channel_ids", std::vector<std::string>{"A", "B"}}});
+        std::ignore = harness.picoscope->settings().activateContext();
+        expect(harness.awaitSamples(1UZ, 10'000UZ)) << "valid channels do not stream" << fatal;
+        harness.stop();
+    };
+
+    "rapid block given more channels while a capture is held back drops that capture, then captures on all channels"_test = [] {
+        simulatedDevice().reset();
+        BlockHarness<gr::DataSet<float>> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture" << fatal;
+        std::ignore = harness.picoscope->settings().set({{"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}});
+        std::ignore = harness.picoscope->settings().activateContext();
+        expect(harness.awaitSamples(1UZ, 3UZ)) << "B does not capture" << fatal; // before: a capture held for A only was published on B too
+        harness.stop();
     };
 
     "rapid block DataSets carry the nearest achievable rate and its time axis"_test = [] {
