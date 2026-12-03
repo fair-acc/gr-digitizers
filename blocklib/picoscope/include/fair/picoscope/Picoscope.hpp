@@ -13,6 +13,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <string_view>
 
 namespace fair::picoscope {
@@ -45,22 +46,6 @@ struct HeldSamples {
     }
 };
 
-/// a channel's input exceeded its range, as GR4 spells acquisition flags (`trigger_meta_info.acquisition_flags.<flag>`); `rx_overflow` means a buffer overrun
-inline constexpr std::string_view kOverRangeFlag = "over_range";
-
-static void setOverRangeFlag(gr::property_map& meta) {
-    gr::property_map details;
-    if (const auto existing = meta.get_if<gr::property_map>(gr::tag::kTriggerMetaInfo)) {
-        details = *existing;
-    }
-    gr::property_map flags;
-    if (const auto existing = details.get_if<gr::property_map>(gr::tag::kAcquisitionFlags)) {
-        flags = *existing;
-    }
-    flags.insert_or_assign(kOverRangeFlag, true);
-    details.insert_or_assign(gr::tag::kAcquisitionFlags, std::move(flags));
-    meta.insert_or_assign(gr::tag::kTriggerMetaInfo, std::move(details));
-}
 [[nodiscard]] static bool isAnalogTrigger(const std::string_view source) { return !source.empty() && !source.starts_with("DI"); }
 
 [[nodiscard]] static std::expected<uint, gr::Error> parseDigitalTriggerSource(std::string_view triggerSrc) {
@@ -105,7 +90,7 @@ struct TriggerNameAndCtx {
                 std::string_view tagTriggerName = triggerNameValue->value_or(std::string_view{});
                 return !tagTriggerName.empty() && tagTriggerName == triggerNameAndCtx.triggerName && contextValue.value_or(std::string_view{}) == *triggerNameAndCtx.ctx;
             } else {
-                assert(false && "Invalid triggername or context type, expected string for both");
+                return false; // an upstream tag with other types matches nothing
             }
         }
     } else { // only trigger_name
@@ -140,6 +125,12 @@ template<typename T>
 concept PicoscopeOutput = std::disjunction_v<std::is_same<T, std::int16_t>, std::is_same<T, float>, std::is_same<T, gr::UncertainValue<float>>, //
     std::is_same<T, gr::DataSet<std::int16_t>>, std::is_same<T, gr::DataSet<float>>, std::is_same<T, gr::DataSet<gr::UncertainValue<float>>>>;
 
+/// Streaming falls behind the device when the read-out is starved; the device's FIFO then fills and overruns silently. Past half
+/// of it the block drops whole chunks, until it is under a quarter; when that does not happen within one FIFO duration, or the
+/// FIFO is three quarters full, it restarts the stream. Each gap is tagged `n_dropped_samples`.
+/// GR4 sizes its default CPU pool by the machine's CPUs, ignoring the process's affinity mask: in a process limited to fewer CPUs
+/// (taskset, cgroups), set `gr::thread_pool::Manager::defaultCpuPool()->setThreadBounds(n, n)` to fit them (a 4824A at 20 MS/s on
+/// 8 channels, limited to 6 CPUs, multi-threaded blocking: 90 % of real time with 16 workers, 99.97 % with 4).
 template<PicoscopeOutput T, PicoscopeImplementationLike TPSImpl, typename TTagMatcher = timingmatcher::TimingMatcher>
 struct Picoscope : gr::Block<Picoscope<T, TPSImpl, TTagMatcher>, gr::SupportedTypes<int16_t, float, gr::UncertainValue<float>, gr::DataSet<int16_t>, gr::DataSet<float>, gr::DataSet<gr::UncertainValue<float>>>> {
     using SuperT                                     = gr::Block<Picoscope, gr::SupportedTypes<int16_t, float, gr::UncertainValue<float>, gr::DataSet<int16_t>, gr::DataSet<float>, gr::DataSet<gr::UncertainValue<float>>>>;
@@ -151,39 +142,6 @@ struct Picoscope : gr::Block<Picoscope<T, TPSImpl, TTagMatcher>, gr::SupportedTy
             return std::is_same_v<T, std::int16_t>;
         }
     }();
-
-    A<std::string, "serial number, empty selects first available device">                serial_number;
-    A<float, "sample rate", gr::Visible>                                                 sample_rate  = 10000.f;
-    A<gr::Size_t, "pre-samples">                                                         pre_samples  = 1000;  // RapidBlock mode only
-    A<gr::Size_t, "post-samples">                                                        post_samples = 1000;  // RapidBlock mode only
-    A<gr::Size_t, "no. captures (rapid block mode)">                                     n_captures   = 1;     // RapidBlock mode only
-    A<bool, "trigger once (rapid block mode)">                                           trigger_once = false; // RapidBlock mode only
-    A<bool, "do arm at start?">                                                          auto_arm     = true;
-    A<std::vector<std::string>, "IDs of enabled channels: `A`, `B`, `C` etc.">           channel_ids;
-    A<std::vector<float>, "Voltage range of enabled channels", gr::Unit<"V">>            channel_ranges;         // PS channel setting
-    A<std::vector<float>, "analog offset the device adds before the ADC", gr::Unit<"V">> channel_analog_offsets; // PS channel setting
-    A<std::vector<std::string>, "Coupling modes of enabled channels">                    channel_couplings;
-    A<std::vector<std::string>, "Signal names of enabled channels">                      signal_names;
-    A<std::vector<std::string>, "Signal units of enabled channels">                      signal_units;
-    A<std::vector<std::string>, "Signal quantity of enabled channels">                   signal_quantities;
-    A<std::vector<float>, "Signal scales of the enabled channels">                       signal_scales;  // only for floats and UncertainValues
-    A<std::vector<float>, "offset of the physical-unit conversion, after signal_scales"> signal_offsets; // only for floats and UncertainValues
-    A<std::string, "trigger channel (A, B, C, ... or DI1, DI2, DI3, ... EXTERNAL)">      trigger_source;
-    A<float, "trigger threshold, analog only">                                           trigger_threshold          = 0.f;
-    A<TriggerDirection, "trigger direction">                                             trigger_direction          = TriggerDirection::Rising;
-    A<std::string, "trigger filter: `<trigger_name>[/<ctx>]`">                           trigger_filter             = "";
-    A<std::string, "arm trigger: `<trigger_name>[/<ctx>]`, if empty not used">           trigger_arm                = "";    // RapidBlock mode only
-    A<std::string, "disarm trigger: `<trigger_name>[/<ctx>]`, if empty not used">        trigger_disarm             = "";    // RapidBlock mode only
-    A<bool, "Enable digital inputs">                                                     digital_port_enable        = false; // only used if digital ports are available: 3000a, 5000a series
-    A<bool, "invert digital port output">                                                digital_port_invert_output = false; // only used if digital ports are available: 3000a, 5000a series
-    A<gr::Size_t, "Timeout after which to not match trigger pulses", gr::Unit<"ns">>     matcher_timeout            = 10'000'000z;
-    A<bool, "verbose console">                                                           verbose_console            = false;
-
-    gr::PortIn<std::uint8_t, gr::Async, gr::Optional> timingIn; // timing tags; may stay unconnected (free-running acquisition)
-
-    std::array<gr::PortOut<T>, TPSImpl::kNAnalogChannels> out;
-
-    // only used for ports with digital ports (3000a + 5000a)
     using TDigitalOutput = std::conditional_t<gr::DataSetLike<T>, gr::DataSet<uint16_t>, uint16_t>;
     gr::PortOut<TDigitalOutput> digitalOut;
 
@@ -194,7 +152,7 @@ struct Picoscope : gr::Block<Picoscope<T, TPSImpl, TTagMatcher>, gr::SupportedTy
     detail::TriggerNameAndCtx _disarmTriggerNameAndCtx;
 
     GR_MAKE_REFLECTABLE(Picoscope, timingIn, out, digitalOut, serial_number, sample_rate, pre_samples, post_samples, n_captures, auto_arm, trigger_once, channel_ids, signal_names, signal_units, signal_quantities, //
-        channel_ranges, channel_analog_offsets, signal_scales, signal_offsets, channel_couplings, trigger_source, trigger_threshold, trigger_direction, digital_port_enable, digital_port_invert_output, trigger_arm, trigger_disarm, matcher_timeout, verbose_console);
+        channel_ranges, channel_analog_offsets, signal_scales, signal_offsets, channel_couplings, trigger_source, trigger_threshold, trigger_direction, digital_port_enable, digital_port_invert_output, trigger_arm, trigger_disarm, matcher_timeout, matcher_hold_back, verbose_console);
 
 private:
     std::optional<PicoscopeWrapper<TPSImpl>> _picoscope;
@@ -202,18 +160,32 @@ private:
     std::array<bool, TPSImpl::kNAnalogChannels> _signalInfoTagPublished{false};
     bool                                        _isArmed      = false; // for RapidBlock mode only
     bool                                        _fetchPending = false; // RapidBlock: a disarmed acquisition the next poll (paused) ends and fetches
-    std::vector<gr::property_map>               _currentTimingTags{};  // contains all tag maps for the currently running acquisition
-    std::vector<gr::property_map>               _nextTimingTags{};     // contains all tag maps for the next acquisition (this is needed if a disarm+arm sequence interrupts a running acquisition)
+    struct HeldFetch {                                                 // one acquisition's captures, held back until their timing tags can have arrived
+        std::vector<std::vector<T>>           dataSets;                // [output][capture], empty for an output not written
+        std::vector<TDigitalOutput>           digital;                 // [capture], if written
+        std::vector<std::vector<std::size_t>> edges;                   // [capture]: trigger edges, samples into the capture
+        std::vector<std::uint64_t>            timestamps;              // [capture]: device samples from the first capture's trigger; empty without
+        std::chrono::system_clock::time_point fetched;
+        float                                 sampleRate;
+    };
+    std::deque<HeldFetch>         _heldFetches{};
+    std::vector<gr::property_map> _captureTags{};             // rapid block: timing tags not yet paired with a capture
+    bool                          _stopWhenPublished = false; // rapid block, `trigger_once`: the stream ends once its capture is out
 
-    std::size_t _unpublishedSamples        = 0;     // The number of unpublished samples already written to the output buffer but not published. Since streaming ports are single producer, we can publish these on the next iteration.
-    bool        _acquisitionRestartPending = false; // an acquisition setting changed while active: restart before the next poll
-    float       _reportedSampleRate        = 0.f;   // the driver's actual rate last handed to the matcher and the log
-    std::size_t _droppedSamples            = 0UZ;   // dropped since the last sample written (outputs full): tagged on the next one
+    std::size_t                                          _unpublishedSamples        = 0;     // The number of unpublished samples already written to the output buffer but not published. Since streaming ports are single producer, we can publish these on the next iteration.
+    bool                                                 _acquisitionRestartPending = false; // an acquisition setting changed while active: restart before the next poll
+    float                                                _reportedSampleRate        = 0.f;   // the driver's actual rate last handed to the matcher and the log
+    std::size_t                                          _droppedSamples            = 0UZ;   // dropped since the last sample written (outputs full): tagged on the next one
+    std::uint64_t                                        _samplesSinceStart         = 0U;    // streaming: the device's samples since the acquisition started (delivered, also those dropped, and estimated pause losses)
+    std::optional<std::chrono::system_clock::time_point> _startHostTime;                     // streaming: host time of the acquisition's first sample, see `updateStartHostTime`
+    std::chrono::system_clock::time_point                _startHostTimeUpdated{};
+    bool                                                 _drainingBacklog = false; // streaming: the device's FIFO is past half full: chunks are dropped unconverted
+    std::chrono::system_clock::time_point                _drainStart{};            // streaming: since when
+    std::optional<std::chrono::system_clock::time_point> _restartGapFrom;          // streaming: host time of the first sample a FIFO overrun lost, until the restarted stream delivers
 
     using THeldSample = std::conditional_t<acquisitionMode == AcquisitionMode::Streaming, T, std::int16_t>; // streaming holds samples back
     std::array<detail::HeldSamples<THeldSample>, TPSImpl::kNAnalogChannels> _heldSamples{};                 // `_unpublishedSamples` each, per acquired channel
     detail::HeldSamples<std::uint16_t>                                      _heldDigital{};                 // and of the digital word, if acquired
-    std::vector<std::size_t>                                                _heldEdges{};                   // trigger edges among the held samples, found once, when their samples arrived
     std::optional<bool>                                                     _triggerLevel{};                // trigger state after the newest held sample; empty: taken from the next sample
     std::vector<std::pair<std::size_t, std::int16_t>>                       _heldOverRange{};               // over-range bits of a chunk, at its first held sample
 
@@ -311,7 +283,7 @@ public:
         };
         const auto overRangeTag = [] {
             gr::property_map map;
-            detail::setOverRangeFlag(map);
+            detail::setAcquisitionFlag(map, kOverRangeFlag);
             return map;
         };
         const auto overRangeTags = [&](std::size_t channelIdx, std::size_t n) { // the held over-range flags of the first `n` samples
@@ -338,9 +310,10 @@ public:
             std::ignore = timingInSpan.consume(0);
             return gr::work::Status::OK;
         }
+        checkDeviceBacklog(std::chrono::system_clock::now());
         // Make acq time a member field and only update if there is new data?
         std::chrono::system_clock::time_point acquisitionTime = std::chrono::system_clock::now();
-        const auto                            pollResult      = _picoscope->poll([&](std::span<std::span<const std::int16_t>> data, std::int16_t overflow) {
+        const auto                            convert         = [&](std::span<std::span<const std::int16_t>> data, std::int16_t overflow) {
             nSamples = data[0].size();
             if (verbose_console) {
                 const auto  thisAcquisitionTime = std::chrono::high_resolution_clock::now();
@@ -375,11 +348,34 @@ public:
                     std::ranges::transform(data.back().first(nSamples), _heldDigital.append(nSamples).begin(), [](std::int16_t word) { return static_cast<std::uint16_t>(word); });
                 }
             }
-        });
-        _droppedSamples += static_cast<std::size_t>(_picoscope->takeSamplesLostToPauses()); // the acquisition paused for a generator setting
-        const float sampleRate   = applyActualSampleRate();
-        const auto  acqStartTime = acquisitionTime - std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples)));
-        acquisitionTime          = acquisitionTime - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples + _unpublishedSamples))));
+        };
+        std::expected<void, Error> pollResult;
+        if (_drainingBacklog) {                          // short-circuit: whole chunks counted, never converted, as fast as the driver hands them over
+            constexpr std::size_t kMaxDrainPolls = 16UZ; // ≤ 16 overview buffers per pass: settings and stops are still served within milliseconds
+            const auto            drop           = [&samplesDropped](std::span<std::span<const std::int16_t>> data, std::int16_t /*overflow*/) { samplesDropped += data[0].size(); };
+            for (std::size_t i = 0UZ; i < kMaxDrainPolls; ++i) {
+                const std::size_t droppedBefore = samplesDropped;
+                pollResult                      = _picoscope->poll(drop);
+                if (!pollResult || samplesDropped == droppedBefore) {
+                    break;
+                }
+            }
+        } else {
+            pollResult = _picoscope->poll(convert);
+        }
+        const std::uint64_t pauseLosses = _picoscope->takeSamplesLostToPauses(); // the acquisition paused for a generator setting
+        _droppedSamples += static_cast<std::size_t>(pauseLosses);
+        _samplesSinceStart += pauseLosses + nSamples + samplesDropped;
+        const float sampleRate = applyActualSampleRate();
+        updateStartHostTime(std::chrono::system_clock::now(), nSamples + samplesDropped > 0UZ, sampleRate);
+        if (_restartGapFrom && nSamples + samplesDropped > 0UZ) { // estimated: from the first lost sample to the restarted stream's first one
+            _droppedSamples += static_cast<std::size_t>(std::max(0.0, std::round(std::chrono::duration<double>(*_startHostTime - *_restartGapFrom).count() * static_cast<double>(sampleRate))));
+            _restartGapFrom.reset();
+        }
+        const auto timeOfSample  = [&](std::int64_t index) { return _startHostTime.value_or(acquisitionTime) + std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::duration<double>(static_cast<double>(index) / static_cast<double>(sampleRate))); };
+        const auto firstNewIndex = static_cast<std::int64_t>(_samplesSinceStart - samplesDropped - nSamples);    // signed: held samples may precede a restarted stream
+        const auto acqStartTime  = timeOfSample(firstNewIndex);                                                  // the first new sample
+        acquisitionTime          = timeOfSample(firstNewIndex - static_cast<std::int64_t>(_unpublishedSamples)); // the first held sample
         if (!pollResult && driverFailed(pollResult.error())) {
             publishNothing();
             return gr::work::Status::DONE;
@@ -407,13 +403,28 @@ public:
             }
             return {}; // none configured, or rejected by `configureDevice`
         }();
-        std::ranges::transform(newEdges, std::back_inserter(_heldEdges), [firstNew = _unpublishedSamples](std::size_t offset) { return firstNew + offset; });
-        auto tagsDriver  = timingInSpan.rawTags() | std::views::transform([](const auto& t) { return t.map; }) | std::ranges::to<std::vector<gr::property_map>>();
-        auto matchedTags = _tagMatcher.match(tagsDriver, _heldEdges, _unpublishedSamples + nSamples, acquisitionTime.time_since_epoch());
-        if (gap) {
-            _tagMatcher.reset(); // the time base does not continue across dropped samples
+        // the matcher works on output-stream indices: samples published since the acquisition started, then the held and new ones
+        const std::size_t                   firstUnpublished = _nSamplesPublished;
+        const std::size_t                   acquiredEnd      = firstUnpublished + _unpublishedSamples + nSamples;
+        const std::vector<std::size_t>      edges            = newEdges | std::views::transform([first = firstUnpublished + _unpublishedSamples](std::size_t offset) { return first + offset; }) | std::ranges::to<std::vector>();
+        const std::vector<gr::property_map> timingTags       = timingInSpan.rawTags() | std::views::transform([](const auto& t) { return gr::property_map(t.map); }) | std::ranges::to<std::vector>();
+        const timingmatcher::HostTimeBase   host{.startNs = std::chrono::duration_cast<std::chrono::nanoseconds>(acquisitionTime.time_since_epoch()).count() - std::llround(static_cast<double>(firstUnpublished) * 1e9 / static_cast<double>(sampleRate)), .sampleRate = static_cast<double>(sampleRate)};
+        const auto                          heldBackEnd = [&] { // the samples taken `matcher_hold_back` ago or earlier: a timing tag arriving later still finds its sample held
+            const auto   heldBackFrom = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() - static_cast<std::int64_t>(matcher_hold_back.value);
+            const double index        = std::floor(host.indexOf(heldBackFrom));
+            return std::clamp(index > 0.0 ? static_cast<std::size_t>(index) : 0UZ, firstUnpublished, acquiredEnd);
+        };
+        const std::size_t publishEnd = gap ? acquiredEnd : heldBackEnd();
+        if (droppedBefore) {
+            _tagMatcher.resetFit(); // the new samples follow a gap: no prediction from before it
         }
-        const std::size_t nPublish           = gap ? _unpublishedSamples + nSamples : matchedTags.processedSamples;
+        auto matchedTags = _tagMatcher.match(timingTags, edges, firstUnpublished, publishEnd, acquiredEnd, host);
+        if (gap) {
+            if (const std::size_t discarded = _tagMatcher.reset(); discarded > 0UZ) { // the time base does not continue across dropped samples
+                gr::log::warning("{}: {} timing events not placed before a gap of dropped samples are discarded", this->name.value, discarded);
+            }
+        }
+        const std::size_t nPublish           = publishEnd - firstUnpublished;
         const auto        publishTagsInOrder = [&](auto& output, std::optional<std::size_t> channelIdx) { // the block's tags first at a shared index
             std::vector<std::pair<std::size_t, gr::property_map>> blockTags;
             if (channelIdx) {
@@ -428,7 +439,8 @@ public:
                 blockTags.emplace_back(_unpublishedSamples, gr::property_map{{gr::tag::kUserData, gr::property_map{{"chunk_start_time", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(acqStartTime.time_since_epoch()).count())}}}});
             }
             auto blockTag = blockTags.begin();
-            for (auto& [index, map] : matchedTags.tags) {
+            for (const auto& [streamIndex, map] : matchedTags.tags) {
+                const std::size_t index = streamIndex - firstUnpublished;
                 for (; blockTag != blockTags.end() && blockTag->first <= index; ++blockTag) {
                     output.publishTag(blockTag->second, blockTag->first);
                 }
@@ -463,27 +475,15 @@ public:
         for (auto& flag : _heldOverRange) {
             flag.first -= nPublish;
         }
-        assert(matchedTags.processedEdges <= _heldEdges.size());
-        _heldEdges.erase(_heldEdges.begin(), _heldEdges.begin() + static_cast<std::ptrdiff_t>(matchedTags.processedEdges)); // consumed, also one the matcher published up to
-        std::erase_if(_heldEdges, [nPublish](std::size_t index) { return index < nPublish; });                              // published without a tag
-        for (std::size_t& index : _heldEdges) {
-            index -= nPublish;
-        }
-
-        // the matched tags by count (a tag sharing a sample with a still unmatched one stays), and the timing samples up to the first
-        // unmatched tag (all of them if there is none), so the timing source never stalls on samples nobody reads
-        const auto  rawTags          = timingInSpan.rawTags();
-        std::size_t samplesToConsume = timingInSpan.size();
-        if (matchedTags.processedTags < static_cast<std::size_t>(std::ranges::distance(rawTags))) {
-            const std::size_t firstUnmatched = (*std::ranges::next(rawTags.begin(), static_cast<std::ptrdiff_t>(matchedTags.processedTags))).index;
-            samplesToConsume                 = firstUnmatched > timingInSpan.streamIndex ? std::min(firstUnmatched - timingInSpan.streamIndex, timingInSpan.size()) : 0UZ;
-        }
-        timingInSpan.consumeRawTags(matchedTags.processedTags);
-        std::ignore = timingInSpan.consume(samplesToConsume);
+        // every timing tag went to the matcher, which keeps what it cannot place yet: the timing source never stalls on unread samples
+        const std::size_t nTimingTags    = static_cast<std::size_t>(std::ranges::distance(timingInSpan.rawTags()));
+        const std::size_t nTimingSamples = timingInSpan.size();
+        timingInSpan.consumeRawTags(nTimingTags);
+        std::ignore = timingInSpan.consume(nTimingSamples);
         for (const auto& msg : matchedTags.messages) { // dropped or doubtful timing events: for the operator, without stopping the acquisition
             gr::log::warning("{}: timing matcher: {}", this->name.value, msg);
         }
-        const bool progressed = nPublish > 0UZ || matchedTags.processedTags > 0UZ || samplesToConsume > 0UZ;
+        const bool progressed = nPublish > 0UZ || nTimingTags > 0UZ || nTimingSamples > 0UZ;
         return progressed ? gr::work::Status::OK : gr::work::Status::INSUFFICIENT_INPUT_ITEMS;
     }
 
@@ -523,7 +523,7 @@ public:
         _isArmed = transitions.armed;
         _fetchPending |= transitions.disarmed;
         _picoscope->setPaused(_fetchPending || !_isArmed); // re-armed only once the disarmed acquisition was ended and fetched
-        if (!_isArmed && !_fetchPending) {
+        if (!_isArmed && !_fetchPending && _heldFetches.empty()) {
             for (auto& output : outputs) {
                 output.publish(0);
             }
@@ -539,17 +539,32 @@ public:
         if (digitalWritten) {
             outputSpace = std::min(outputSpace, digitalOutSpan.size());
         }
-        if (outputSpace < n_captures) { // one acquisition delivers up to `n_captures` DataSets per output: fetch it only when all fit
-            for (auto& output : outputs) {
-                output.publish(0);
+        std::size_t nPublished  = 0UZ;
+        const auto  publishHeld = [&](bool waitForHoldBack) { // the held acquisitions whose hold-back passed (or all), as far as the outputs take them
+            const auto heldBack = waitForHoldBack ? std::chrono::nanoseconds(matcher_hold_back.value) : std::chrono::nanoseconds::min();
+            for (; !_heldFetches.empty() && std::chrono::system_clock::now() >= _heldFetches.front().fetched + heldBack && outputSpace - nPublished >= _heldFetches.front().edges.size(); _heldFetches.pop_front()) {
+                HeldFetch& fetch = _heldFetches.front();
+                placeTimingEvents(fetch, written, digitalWritten);
+                for (std::size_t capture = 0UZ; capture < fetch.edges.size(); ++capture, ++nPublished) {
+                    for (std::size_t k = 0UZ; k < outputs.size(); ++k) {
+                        if (written(k)) {
+                            outputs[k][nPublished] = std::move(fetch.dataSets[k][capture]);
+                        }
+                    }
+                }
             }
-            digitalOutSpan.publish(0);
-            return gr::work::Status::INSUFFICIENT_OUTPUT_ITEMS;
-        }
-        std::size_t nCaptures  = 0;
-        const auto  pollResult = _picoscope->poll([&](const std::span<std::span<const std::int16_t>> data, const std::int16_t overflow) {
-            const std::chrono::system_clock::time_point acquisitionTime = std::chrono::system_clock::now();
-            const float                                 sampleRate      = applyActualSampleRate(); // the acquisition may have started within this poll
+        };
+        publishHeld(true);
+
+        constexpr std::size_t kMaxHeldFetches = 2UZ; // beyond, the outputs are full: the device waits with its next acquisition
+        HeldFetch             fetch{.dataSets = std::vector<std::vector<T>>(outputs.size())};
+        const bool            polls      = _heldFetches.size() < kMaxHeldFetches;
+        const auto            pollResult = !polls ? std::expected<void, Error>{} : _picoscope->poll([&](const std::span<std::span<const std::int16_t>> data, const std::int16_t overflow) {
+            const float sampleRate = applyActualSampleRate(); // the acquisition may have started within this poll
+            fetch.sampleRate       = sampleRate;
+            if (fetch.edges.empty()) {
+                fetch.fetched = std::chrono::system_clock::now(); // before the wrapper arms the device again in this poll
+            }
             for (std::size_t channelIdx = 0; channelIdx < channel_ids.value.size(); channelIdx++) {
                 if (!written(channelIdx)) {
                     continue;
@@ -557,108 +572,126 @@ public:
                 const auto [hardwareIdx, dataIdx]  = channelIndices(channelIdx);
                 const ChannelConversion conversion = channelConversion(channelIdx);
                 const auto              driverData = data[dataIdx];
-                outputs[channelIdx][nCaptures]     = createDataset(channelIdx, driverData.size(), sampleRate);
-                for (std::size_t j = 0; j < driverData.size(); ++j) {
-                    if constexpr (std::is_same_v<TSample, float>) {
-                        outputs[channelIdx][nCaptures].signal_values[j] = conversion.offset + conversion.gain * static_cast<float>(driverData[j]);
-                    } else if constexpr (std::is_same_v<TSample, gr::UncertainValue<float>>) {
-                        outputs[channelIdx][nCaptures].signal_values[j] = gr::UncertainValue(conversion.offset + conversion.gain * static_cast<float>(driverData[j]), conversion.uncertainty);
-                    } else if constexpr (std::is_same_v<TSample, int16_t>) {
-                        outputs[channelIdx][nCaptures].signal_values[j] = driverData[j];
-                    }
-                }
+                T&                      dataSet    = fetch.dataSets[channelIdx].emplace_back(createDataset(channelIdx, driverData.size(), sampleRate));
+                std::ranges::transform(driverData, dataSet.signal_values.begin(), [&conversion](std::int16_t count) { return conversion.template to<TSample>(count); });
                 if (overflow & (1 << hardwareIdx)) {
-                    detail::setOverRangeFlag(outputs[channelIdx][nCaptures].metaInformation(0UZ));
+                    detail::setAcquisitionFlag(dataSet.metaInformation(0UZ), kOverRangeFlag);
                 }
                 if constexpr (std::is_same_v<TSample, float> || std::is_same_v<TSample, std::int16_t>) {
-                    gr::dataset::updateMinMax(outputs[channelIdx][nCaptures]);
+                    gr::dataset::updateMinMax(dataSet);
                 } else {
                     // TODO: fix UncertainValue, it requires changes in GR4
                 }
             }
             if constexpr (TPSImpl::kNDigitalChannels > 0) {
                 if (digitalWritten) { // `data.back()` is the digital word only when it was acquired
-                    digitalOutSpan[nCaptures] = createDatasetDigital(data.back().size());
+                    TDigitalOutput& dataSet = fetch.digital.emplace_back(createDatasetDigital(data.back().size()));
                     for (std::size_t j = 0; j < data.back().size(); ++j) {
-                        if (digital_port_invert_output) {
-                            digitalOutSpan[nCaptures].signal_values[j] = static_cast<std::uint16_t>(~data.back()[j]);
-                        } else {
-                            digitalOutSpan[nCaptures].signal_values[j] = static_cast<std::uint16_t>(data.back()[j]);
-                        }
+                        dataSet.signal_values[j] = digital_port_invert_output ? static_cast<std::uint16_t>(~data.back()[j]) : static_cast<std::uint16_t>(data.back()[j]);
                     }
                 }
             }
-            _tagMatcher.reset();                                     // reset the tag matcher because for triggered acquisition there is always a gap in the data
-            std::vector<std::size_t> triggerOffsets = {pre_samples}; // by default, only give the edge that has actually triggered this acquisition
-            // if the trigger channel is also digitised, we can additionally add other edges within the acquisition window.
+            std::vector<std::size_t> edges = {pre_samples}; // the edge that triggered the capture, and others of the trigger channel if it is digitised
             if (detail::isDigitalTrigger(trigger_source)) {
                 if constexpr (TPSImpl::kNDigitalChannels > 0) {
                     if (const std::expected<uint, gr::Error> digitalPin = detail::parseDigitalTriggerSource(trigger_source); digitalPin && digitalWritten) {
                         std::optional<bool> level; // each capture starts from its first sample
-                        triggerOffsets = findDigitalTriggers(digitalPin.value(), digitalOutSpan[nCaptures].signalValues(0UZ), level);
+                        edges = findDigitalTriggers(digitalPin.value(), fetch.digital.back().signalValues(0UZ), level);
                     }
                 }
             } else {
                 for (const auto& [i, channel] : std::views::zip(std::views::iota(0U), channel_ids.value)) {
                     if (channel == std::string_view{trigger_source} && written(i)) {
                         std::optional<bool> level; // each capture starts from its first sample
-                        triggerOffsets = findAnalogTriggers(static_cast<std::size_t>(i), outputs[static_cast<std::size_t>(i)][nCaptures].signalValues(0UZ), level);
+                        edges = findAnalogTriggers(static_cast<std::size_t>(i), fetch.dataSets[i].back().signalValues(0UZ), level);
                     }
                 }
             }
-            auto triggerTags = _tagMatcher.match(_currentTimingTags, triggerOffsets, pre_samples + post_samples, acquisitionTime.time_since_epoch() - std::chrono::nanoseconds(static_cast<long>(1e9f * static_cast<float>(pre_samples + post_samples) / sampleRate)));
-            for (const auto& msg : triggerTags.messages) { // dropped or doubtful timing events: for the operator, without stopping the acquisition
-                gr::log::warning("{}: timing matcher: {}", this->name.value, msg);
-            }
-            _currentTimingTags = std::move(_nextTimingTags);
-            _nextTimingTags.clear();
-            if (!triggerTags.tags.empty()) {
-                for (std::size_t channelIdx = 0; channelIdx < channel_ids.value.size(); ++channelIdx) {
-                    if (!written(channelIdx)) {
-                        continue;
-                    }
-                    auto& output = outputs[channelIdx][nCaptures];
-                    for (auto& [index, map] : triggerTags.tags) {
-                        if (static_cast<std::ptrdiff_t>(index) >= 0u) {
-                            output.timing_events[0].push_back({static_cast<std::ptrdiff_t>(index), map});
-                        }
-                    }
-                }
-                if constexpr (TPSImpl::kNDigitalChannels > 0) {
-                    for (auto& [index, map] : triggerTags.tags) {
-                        if (digitalWritten && static_cast<std::ptrdiff_t>(index) >= 0u) {
-                            digitalOutSpan[nCaptures].timing_events[0].push_back({static_cast<std::ptrdiff_t>(index), map});
-                        }
-                    }
-                }
-            }
-            nCaptures++;
+            fetch.edges.push_back(std::move(edges));
         });
+        if (!fetch.edges.empty()) {
+            fetch.timestamps = _picoscope->captureTimestamps() | std::ranges::to<std::vector>();
+            _heldFetches.push_back(std::move(fetch));
+            if (trigger_once) {
+                _picoscope->stopAcquisition();
+                _stopWhenPublished = true;
+            }
+        }
         if (!pollResult && driverFailed(pollResult.error())) {
-            publishCaptures(nCaptures); // captures fetched before the failure
+            publishHeld(false); // the acquisition ends with the driver: what it fetched goes out at once, without waiting for late tags
+            publishCaptures(nPublished);
             return gr::work::Status::DONE;
         }
-        if (pollResult && _fetchPending) { // a poll while paused ends the running acquisition and fetches its captures
+        if (polls && pollResult && _fetchPending) { // a poll while paused ends the running acquisition and fetches its captures
             _fetchPending = false;
             _picoscope->setPaused(!_isArmed);
         }
-
-        if (nCaptures == 0) { // no new data to publish
-            // todo: consume old timing tags while there are no updates happening
-            for (auto& output : outputs) {
-                output.publish(0);
-            }
-            digitalOutSpan.publish(0);
-            return gr::work::Status::INSUFFICIENT_INPUT_ITEMS;
-        }
-
-        publishCaptures(nCaptures);
-
-        if (trigger_once) {
-            _picoscope->stopAcquisition();
+        publishCaptures(nPublished); // a fetch is published by a later call, after it read the timing tags that came in meanwhile
+        if (_stopWhenPublished && _heldFetches.empty()) {
             return gr::work::Status::DONE;
         }
-        return gr::work::Status::OK;
+        return nPublished > 0UZ || !fetch.edges.empty() ? gr::work::Status::OK : gr::work::Status::INSUFFICIENT_INPUT_ITEMS;
+    }
+
+    /// pairs the timing tags with one acquisition's captures by time and adds them as timing events: the captures on one sample axis,
+    /// from the device's trigger timestamps (3000A, 5000A, 6000); else one capture after the host time it was fetched at; else (4000A,
+    /// several captures) capture k on the k-th last event announcing an edge, when there are as many; tags in no capture are dropped
+    void placeTimingEvents(HeldFetch& fetch, const auto& written, bool digitalWritten) {
+        const std::size_t             nCaptures   = fetch.edges.size();
+        const std::size_t             captureSize = pre_samples + post_samples;
+        const double                  fs          = static_cast<double>(fetch.sampleRate);
+        const std::int64_t            fetchedNs   = std::chrono::duration_cast<std::chrono::nanoseconds>(fetch.fetched.time_since_epoch()).count();
+        const auto                    wrTimeOf    = [](const gr::property_map& tag) { return tag.value_or<std::uint64_t>(gr::tag::kTriggerTime, 0U); };
+        auto                          candidates  = std::ranges::partition(_captureTags, [&](const gr::property_map& tag) { return static_cast<std::int64_t>(wrTimeOf(tag)) <= fetchedNs; }); // later ones wait for the next acquisition
+        std::vector<gr::property_map> tags(std::make_move_iterator(_captureTags.begin()), std::make_move_iterator(candidates.begin()));
+        _captureTags.erase(_captureTags.begin(), candidates.begin());
+
+        std::vector<std::size_t>    captureStarts(nCaptures);
+        timingmatcher::HostTimeBase host{.startNs = 0, .sampleRate = fs};
+        if (!fetch.timestamps.empty()) {
+            std::ranges::copy(fetch.timestamps, captureStarts.begin());
+            host.startNs = fetch.fetchedNs - std::llround(static_cast<double>(captureStarts.back() + captureSize) * 1e9 / fs);
+        } else if (nCaptures == 1UZ) {
+            host.startNs = fetch.fetchedNs - std::llround(static_cast<double>(captureSize) * 1e9 / fs);
+        } else {
+            std::vector<std::uint64_t> announced = tags | std::views::filter([](const gr::property_map& tag) { return tag.value_or<gr::property_map>(gr::tag::kTriggerMetaInfo, gr::property_map{}).value_or<bool>(std::string{kHwTriggerKey}, false); }) | std::views::transform(wrTimeOf) | std::ranges::to<std::vector>();
+            std::ranges::sort(announced);
+            if (announced.size() < nCaptures) {
+                gr::log::warning("{}: {} captures without trigger timestamps, {} timing events announcing an edge: they cannot be paired, no timing events", this->name.value, nCaptures, announced.size());
+                return;
+            }
+            const std::span<const std::uint64_t> triggers = std::span(announced).last(nCaptures); // the device was armed for the last ones
+            for (std::size_t capture = 0UZ; capture < nCaptures; ++capture) {
+                captureStarts[capture] = static_cast<std::size_t>(std::llround(static_cast<double>(triggers[capture] - triggers.front()) * fs * 1e-9));
+            }
+            host.startNs = static_cast<std::int64_t>(triggers.front()) - std::llround(static_cast<double>(pre_samples) * 1e9 / fs);
+        }
+        const std::int64_t earliestNs = host.timeOf(static_cast<double>(captureStarts.front())) - _tagMatcher.timeout.count(); // older tags precede every capture
+        std::erase_if(tags, [&](const gr::property_map& tag) { return static_cast<std::int64_t>(wrTimeOf(tag)) < earliestNs; });
+        std::vector<std::size_t> edges;
+        for (std::size_t capture = 0UZ; capture < nCaptures; ++capture) {
+            std::ranges::transform(fetch.edges[capture], std::back_inserter(edges), [base = captureStarts[capture]](std::size_t offset) { return base + offset; });
+        }
+        _tagMatcher.reset();
+        const auto placed = _tagMatcher.match(tags, edges, 0UZ, captureStarts.back() + captureSize, std::numeric_limits<std::size_t>::max(), host);
+        for (const auto& msg : placed.messages) { // dropped or doubtful timing events: for the operator, without stopping the acquisition
+            gr::log::warning("{}: timing matcher: {}", this->name.value, msg);
+        }
+        for (const auto& [index, map] : placed.tags) {
+            const auto capture = std::ranges::find_if(std::views::iota(0UZ, nCaptures), [&](std::size_t c) { return index >= captureStarts[c] && index < captureStarts[c] + captureSize; });
+            if (capture == std::ranges::end(std::views::iota(0UZ, nCaptures))) {
+                continue; // between captures: not acquired
+            }
+            const auto offset = static_cast<std::ptrdiff_t>(index - captureStarts[*capture]);
+            for (std::size_t k = 0UZ; k < fetch.dataSets.size(); ++k) {
+                if (written(k)) {
+                    fetch.dataSets[k][*capture].timing_events[0].push_back({offset, map});
+                }
+            }
+            if (digitalWritten) {
+                fetch.digital[*capture].timing_events[0].push_back({offset, map});
+            }
+        }
     }
 
     struct ArmTransitions {
@@ -667,20 +700,17 @@ public:
         std::size_t missedWindows = 0UZ;   // arm windows that opened and closed within the batch, before the device could be armed
     };
 
-    /// applies the arm and disarm tags of one batch in stream order; the other tags of an armed window go to its acquisition, those of a
-    /// window opened after a disarm in this batch to the next one, and those of a missed window nowhere
+    /// applies the arm and disarm tags of one batch in stream order; every tag waits in `_captureTags` to be paired with a capture by time
     ArmTransitions processTagsTriggered(gr::InputSpanLike auto& tagData) {
-        ArmTransitions                result{.armed = _isArmed};
-        const bool                    usesArmTags = !trigger_arm.value.empty() || !trigger_disarm.value.empty();
-        bool                          openedHere  = false; // the armed window opened within this batch
-        std::vector<gr::property_map> openedHereTags;
+        ArmTransitions result{.armed = _isArmed};
+        const bool     usesArmTags = !trigger_arm.value.empty() || !trigger_disarm.value.empty();
+        bool           openedHere  = false; // the armed window opened within this batch
         for (const auto& [i, tagMap] : tagData.tags()) {
+            gr::property_map map = tagMap.get().owned();
             if (usesArmTags) {
-                const gr::property_map map = tagMap.get().owned();
                 if (!result.armed && detail::tagContainsTrigger(map, _armTriggerNameAndCtx)) {
                     result.armed = true;
                     openedHere   = true;
-                    openedHereTags.clear();
                 } else if (result.armed && detail::tagContainsTrigger(map, _disarmTriggerNameAndCtx)) {
                     result.armed = false;
                     result.disarmed |= !openedHere;
@@ -688,16 +718,13 @@ public:
                     openedHere = false;
                 }
             }
-            if (result.armed) {
-                (openedHere ? openedHereTags : _currentTimingTags).emplace_back(tagMap.get());
+            if (result.armed || _fetchPending || !_heldFetches.empty()) { // else no capture can take it
+                _captureTags.push_back(std::move(map));
             }
         }
-        if (openedHere) {
-            if (result.disarmed) { // starts after the disarmed acquisition was fetched
-                _nextTimingTags = std::move(openedHereTags);
-            } else {
-                std::ranges::move(openedHereTags, std::back_inserter(_currentTimingTags));
-            }
+        constexpr std::size_t kMaxCaptureTags = 1UZ << 14; // armed without a trigger: tags pile up, the oldest cannot belong to a later capture
+        if (_captureTags.size() > kMaxCaptureTags) {
+            _captureTags.erase(_captureTags.begin(), _captureTags.end() - static_cast<std::ptrdiff_t>(kMaxCaptureTags));
         }
         std::ignore = tagData.consume(tagData.size());
         tagData.consumeRawTags(tagData.rawTags().size());
@@ -832,15 +859,17 @@ public:
     }
 
     void start() {
-        if (acquisitionMode == AcquisitionMode::Streaming) { // an output that carries data drops samples whenever its buffer cannot take a driver chunk
+        if (acquisitionMode == AcquisitionMode::Streaming) { // an output that carries data drops samples whenever its buffer cannot take the held-back samples and a driver chunk
+            const std::size_t needed   = static_cast<std::size_t>(std::ceil(static_cast<double>(matcher_hold_back.value) * 1e-9 * static_cast<double>(sample_rate.value))) + detail::streamingChunkSamples(sample_rate);
+            const auto        tooSmall = [&](std::string_view port, std::size_t size) { this->emitErrorMessage(std::format("{}::start()", this->name), gr::Error(std::format("port {} holds {} samples: the hold-back and a driver chunk need {}, samples will be dropped", port, size, needed))); };
             for (const auto& [i, port] : std::views::zip(std::views::iota(0UZ), out) | std::views::take(channel_ids.value.size())) {
-                if (port.isConnected() && port.bufferSize() < 10000) {
-                    this->emitErrorMessage(std::format("{}::start()", this->name), gr::Error(std::format("Buffer size seems very small for streaming acquisition: port out[{}], {} samples", i, port.bufferSize())));
+                if (port.isConnected() && port.bufferSize() < needed) {
+                    tooSmall(std::format("out[{}]", i), port.bufferSize());
                 }
             }
             const bool digitalAcquired = TPSImpl::kNDigitalChannels > 0 && (digital_port_enable || detail::isDigitalTrigger(trigger_source));
-            if (digitalAcquired && digitalOut.isConnected() && digitalOut.bufferSize() < 10000) {
-                this->emitErrorMessage(std::format("{}::start()", this->name), gr::Error(std::format("Buffer size seems very small for streaming acquisition: port digitalOut, {} samples", digitalOut.bufferSize())));
+            if (digitalAcquired && digitalOut.isConnected() && digitalOut.bufferSize() < needed) {
+                tooSmall("digitalOut", digitalOut.bufferSize());
             }
         } else {
             for (const auto& [i, port] : std::views::zip(std::views::iota(0UZ), out | std::views::take(channel_ids.value.size()))) {
@@ -853,8 +882,9 @@ public:
         _droppedSamples    = 0UZ;
         _nSamplesPublished = 0UZ;
         _isArmed           = false;
-        _currentTimingTags.clear();
-        _nextTimingTags.clear();
+        _heldFetches.clear();
+        _captureTags.clear();
+        _stopWhenPublished = false;
         startAcquisition();                           // the loop polls: a poll without a data handler here would drop the data it fetches
         if (gr::lifecycle::isActive(this->state())) { // the loop's own condition: a `start()` outside the lifecycle (opening the unit early) only opens it
             _ioTask.start([this] { acquisitionLoop(); });
@@ -880,8 +910,58 @@ public:
         std::ranges::for_each(_heldSamples, &detail::HeldSamples<THeldSample>::clear);
         _heldDigital.clear();
         _heldOverRange.clear();
-        _heldEdges.clear();
         _triggerLevel.reset();
+    }
+
+    /// the host time of the acquisition's first sample: the lower envelope over polls of (poll time − samples since the start / rate),
+    /// since a sample reaches the host only after it was taken (a delivery delay makes a poll's estimate later, never earlier);
+    /// it rises by at most `kDeviceClockTolerance` per second, so a device clock slower than the host's is followed
+    void updateStartHostTime(std::chrono::system_clock::time_point pollTime, bool delivered, float sampleRate) {
+        constexpr double kDeviceClockTolerance = 50e-6; // 4824A: −9.8 ppm against an NTP-disciplined host (measured)
+        if (!delivered) {                               // a poll without samples (also those while the unit opens, which takes seconds) bounds nothing
+            return;
+        }
+        const auto estimate = pollTime - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::duration<double>(static_cast<double>(_samplesSinceStart) / static_cast<double>(sampleRate)));
+        if (_startHostTime) {
+            const auto allowedRise = std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::duration<double>(kDeviceClockTolerance * std::chrono::duration<double>(pollTime - _startHostTimeUpdated).count()));
+            _startHostTime         = std::min(*_startHostTime + allowedRise, estimate);
+        } else {
+            _startHostTime = estimate;
+        }
+        _startHostTimeUpdated = pollTime;
+    }
+
+    /// the device's FIFO, from the time base (samples it acquired by `now` that were not fetched), before each poll: past half of it,
+    /// whole chunks are dropped unconverted until it is under a quarter (the read-out catches up instead of the stream stopping);
+    /// the stream is restarted when dropping does not get there within one FIFO duration (a link without headroom: 4824A at
+    /// 20 MS/s on 8 channels) or the backlog passes three quarters: past all of it the device overruns, and what it delivers
+    /// from then on is corrupt without a sign (the margin covers the estimate, which starts no earlier than the device did)
+    void checkDeviceBacklog(std::chrono::system_clock::time_point now) {
+        const float         rate = _picoscope->actualSampleRate();
+        const std::uint64_t fifo = _picoscope->streamingFifoSamples();
+        if (!_startHostTime || rate <= 0.f || fifo == 0U) {
+            return;
+        }
+        const double samplesPerSecond = static_cast<double>(rate);
+        const double fifoSamples      = static_cast<double>(fifo);
+        const double backlog          = std::chrono::duration<double>(now - *_startHostTime).count() * samplesPerSecond - static_cast<double>(_samplesSinceStart);
+        const bool   droppingTooLong  = _drainingBacklog && std::chrono::duration<double>(now - _drainStart).count() > fifoSamples / samplesPerSecond;
+        if (backlog > 0.75 * fifoSamples || droppingTooLong) {
+            gr::log::warning("{}: restarting the stream, {} ({:.0f} samples behind, the FIFO holds {})", this->name.value, droppingTooLong ? "dropping did not catch up within one FIFO duration" : "the FIFO is three quarters full", backlog, fifo);
+            _restartGapFrom = *_startHostTime + std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::duration<double>(static_cast<double>(_samplesSinceStart) / samplesPerSecond));
+            _picoscope->restartAcquisition();
+            _samplesSinceStart = 0U; // the restarted stream has a time base of its own
+            _startHostTime.reset();
+            _drainingBacklog = false;
+        } else if (backlog > 0.5 * fifoSamples) {
+            if (!_drainingBacklog) {
+                gr::log::warning("{}: the read-out falls behind the device ({:.0f} of {} FIFO samples): dropping until under a quarter", this->name.value, backlog, fifo);
+                _drainStart = now;
+            }
+            _drainingBacklog = true;
+        } else if (backlog < 0.25 * fifoSamples) {
+            _drainingBacklog = false;
+        }
     }
 
     /// opens the unit if it is closed (with all channel and trigger settings), then starts acquiring with the current settings
@@ -892,7 +972,11 @@ public:
         }
         _acquisitionRestartPending = false;
         _fetchPending              = false; // a restart ends the running acquisition
-        _reportedSampleRate        = 0.f;
+        _samplesSinceStart         = 0U;
+        _startHostTime.reset();
+        _drainingBacklog = false;
+        _restartGapFrom.reset();
+        _reportedSampleRate = 0.f;
         _signalInfoTagPublished.fill(false);
         _tagMatcher.reset();
         if constexpr (acquisitionMode == AcquisitionMode::Streaming) {

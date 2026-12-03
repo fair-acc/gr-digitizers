@@ -179,6 +179,29 @@ template<PicoscopeImplementationLike TPSImpl>
     return false;
 }
 
+/// `DISABLE_SENSITIVE_TESTS` set, and not to "0" (CI's coverage job: instrumented, slow): the tests that pass only while the host keeps
+/// real time within a few tens of ms are reported skipped
+[[nodiscard]] inline bool sensitiveTestsDisabled() {
+    const char* value = std::getenv("DISABLE_SENSITIVE_TESTS");
+    return value != nullptr && *value != '\0' && std::string_view{value} != "0";
+}
+
+/// prefixes a test that passes only while the host keeps real time within a few tens of ms: `skip` when `sensitiveTestsDisabled()`, else no tag
+[[nodiscard]] inline auto sensitive() { return sensitiveTestsDisabled() ? boost::ut::skip : std::remove_cvref_t<decltype(boost::ut::skip)>{}; }
+
+/// a table test's cases, less those marked `sensitive` when `sensitiveTestsDisabled()`: each of those registers a skipped placeholder
+template<typename TCase>
+[[nodiscard]] std::vector<TCase> withoutSensitiveCases(std::string_view testName, std::vector<TCase> cases) {
+    using namespace boost::ut;
+    if (sensitiveTestsDisabled()) {
+        for (const TCase& c : cases | std::views::filter(&TCase::sensitive)) {
+            skip / boost::ut::test(std::format("{}: {}", testName, c.name)) = [] {};
+        }
+        std::erase_if(cases, [](const TCase& c) { return c.sensitive; });
+    }
+    return cases;
+}
+
 /// registers `name (<family>)`, run when that family's device is present and tagged `skip` otherwise
 template<PicoscopeImplementationLike TPSImpl, typename TTest>
 void testIfPicoscopePresent(std::string_view name, const TTest& test) {
