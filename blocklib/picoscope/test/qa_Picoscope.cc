@@ -11,6 +11,7 @@
 #include <fair/picoscope/Picoscope4000a.hpp>
 #include <fair/picoscope/Picoscope5000a.hpp>
 #include <fair/picoscope/Picoscope6000.hpp>
+#include <fair/picoscope/PicoscopeSignalGenerator.hpp>
 
 #include <cstdio>
 #include <cstdlib>
@@ -429,8 +430,80 @@ const boost::ut::suite PicoscopeTests = [] {
         }
     });
 
-    forEachPicoscope("rapid block continuous", []<PicoscopeImplementationLike PicoscopeT> {
-        if (!promptForTestCase(std::format("rapid block continuous: {}", gr::meta::type_name<PicoscopeT>()))) {
+    // the bench wires the signal generator's output to channel A: the acquisition block reads back what the generator block sets
+    const auto awgLoopback = []<PicoscopeImplementationLike TPSImpl>(std::string_view name, gr::property_map generatorSettings, std::vector<float> arbitrary, auto check) {
+        if (!promptForTestCase(std::format("{} (signal generator wired to A): {}", name, gr::meta::type_name<TPSImpl>()))) {
+            return;
+        }
+        Graph flowGraph;
+        auto& ps        = flowGraph.emplaceBlock<Picoscope<float, TPSImpl>>({{"sample_rate", 100'000.f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto& sinkA     = flowGraph.emplaceBlock<BulkTagSink<float>>({{"log_samples", true}, {"log_tags", false}});
+        auto& generator = flowGraph.emplaceBlock<PicoscopeSignalGenerator<TPSImpl>>(std::move(generatorSettings));
+        expect(flowGraph.connect<"out#0", "in">(ps, sinkA, gr::EdgeParameters{.minBufferSize = 1UZ << 18}).has_value()) << fatal;
+        if (!arbitrary.empty()) {
+            auto& source = flowGraph.emplaceBlock<WaveformSource>({{"waveform", std::move(arbitrary)}});
+            expect(flowGraph.connect<"out", "in">(source, generator).has_value()) << fatal;
+        }
+        ReleasedEvent* event = nullptr; // fired once the unit is open, so the generator is ready for it
+        if (generator.trigger_filter.value.size() > 0UZ) {
+            event = std::addressof(flowGraph.emplaceBlock<ReleasedEvent>({{"event_name", generator.trigger_filter.value}}));
+            expect(flowGraph.connect<"out", "timingIn">(*event, generator).has_value()) << fatal;
+        }
+        scheduler::Simple<scheduler::ExecutionPolicy::multiThreaded> sched{};
+        std::ignore                = sched.exchange(std::move(flowGraph));
+        sched.house_keeping_policy = gr::HouseKeepPolicy::Light;
+        expect(sched.changeStateTo(lifecycle::State::INITIALISED).has_value()) << fatal;
+        expect(sched.changeStateTo(lifecycle::State::RUNNING).has_value()) << fatal;
+        expect(awaitCondition(std::chrono::seconds(20), [&] { return sinkA._nSamplesProduced >= 10'000UZ; })) << "no samples" << fatal; // the open takes seconds
+        if (event != nullptr) {
+            event->_released = true;
+        }
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return sinkA._nSamplesProduced >= 200'000UZ; })) << "the stream stalled" << fatal;
+        expect(sched.changeStateTo(lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == lifecycle::State::STOPPED; })) << fatal;
+        check(std::span<const float>(sinkA._samples));
+    };
+
+    forEachPicoscope("signal generator: built-in sine", [&]<PicoscopeImplementationLike TPSImpl> {
+        awgLoopback.template operator()<TPSImpl>("signal generator: built-in sine", {{"signal_type", std::string{"Sine"}}, {"frequency", 1000.0}, {"amplitude", 1.f}}, {}, [](std::span<const float> samples) {
+            const auto  last  = samples.last(50'000UZ); // 0.5 s at 100 kS/s, long after the generator was set
+            std::size_t rises = 0UZ;
+            for (std::size_t i = 1UZ; i < last.size(); ++i) {
+                rises += last[i - 1UZ] < 0.f && last[i] >= 0.f ? 1UZ : 0UZ;
+            }
+            expect(approx(rises, 500UZ, 5UZ)) << "1 kHz: 500 periods in 0.5 s";
+            expect(approx(std::ranges::max(last), 1.f, 0.05f) && approx(std::ranges::min(last), -1.f, 0.05f)) << std::format("1 V peak: {} … {} V", std::ranges::min(last), std::ranges::max(last));
+        });
+    });
+
+    forEachPicoscope("signal generator: arbitrary waveform", [&]<PicoscopeImplementationLike TPSImpl> {
+        const auto           ramp = std::views::iota(0, 1000) | std::views::transform([](int i) { return static_cast<float>(i) / 999.f; }) | std::ranges::to<std::vector>(); // 0 … 1
+        awgLoopback.template operator()<TPSImpl>("signal generator: arbitrary waveform", {{"signal_type", std::string{"Arbitrary"}}, {"frequency", 100.0}, {"amplitude", 2.f}, {"offset", -1.f}}, ramp, [](std::span<const float> samples) {
+            const auto  last   = samples.last(50'000UZ);
+            std::size_t resets = 0UZ;
+            for (std::size_t i = 1UZ; i < last.size(); ++i) {
+                resets += last[i] < last[i - 1UZ] - 1.f ? 1UZ : 0UZ;
+            }
+            expect(approx(resets, 50UZ, 2UZ)) << "the ramp restarts 100 times per second";
+            expect(approx(std::ranges::max(last), 1.f, 0.05f) && approx(std::ranges::min(last), -1.f, 0.05f)) << std::format("2 · ramp − 1: {} … {} V", std::ranges::min(last), std::ranges::max(last));
+        });
+    });
+
+    forEachPicoscope("signal generator: burst per timing tag", [&]<PicoscopeImplementationLike TPSImpl> {
+        awgLoopback.template operator()<TPSImpl>("signal generator: burst per timing tag", {{"signal_type", std::string{"Square"}}, {"frequency", 1000.0}, {"amplitude", 1.f}, {"trigger_filter", std::string{"EVT"}}, {"burst_periods", gr::Size_t{5}}}, {}, [](std::span<const float> samples) {
+            std::vector<std::size_t> rises; // between bursts the generator holds the waveform's end value (4824A: the square's low level)
+            for (std::size_t i = 1UZ; i < samples.size(); ++i) {
+                if (samples[i - 1UZ] < 0.f && samples[i] >= 0.f) {
+                    rises.push_back(i);
+                }
+            }
+            expect(eq(rises.size(), 5UZ) >> fatal) << std::format("5 periods from the one tag; rising zero crossings at {}", rises | std::views::take(8));
+            expect(approx(rises.back() - rises.front(), 400UZ, 4UZ)) << "1 kHz: 100 samples apart at 100 kS/s";
+        });
+    });
+
+    forEachPicoscope("rapid block continuous", []<PicoscopeImplementationLike TPSImpl> {
+        if (!promptForTestCase(std::format("rapid block continuous: {}", gr::meta::type_name<TPSImpl>()))) {
             return;
         }
         using namespace std::chrono_literals;

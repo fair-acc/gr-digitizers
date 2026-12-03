@@ -2,7 +2,13 @@
 #define GR_DIGITIZERS_PICOSCOPEAPI_HPP
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <expected>
+#include <format>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -11,6 +17,8 @@
 #include <source_location>
 #include <thread>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #ifdef __GNUC__
 #pragma GCC diagnostic push // ignore warning of external libraries that from this lib-context we do not have any control over
@@ -84,6 +92,10 @@ enum class Coupling {
 
 enum class TriggerDirection { Rising, Falling, Low, High };
 
+enum class SignalType { Sine, Square, Triangle, RampUp, RampDown, Sinc, Gaussian, HalfSine, DcVoltage, Arbitrary }; // the signal generator's waveforms every family has; `Arbitrary`: a buffer of samples
+
+enum class SigGenTrigger { None, Software }; // free-running, or a burst per `sigGenSoftwareControl`
+
 enum class TimeUnits { fs, ps, ns, us, ms, s };
 
 enum class ChannelName { A, B, C, D, E, F, G, H, EXTERNAL, AUX };
@@ -142,12 +154,20 @@ struct TimebaseLayout {
     return {best, static_cast<float>(1.0 / timebaseInterval(layout, best))};
 }
 
+/// the units of a time interval per second: `interval · unit = 1 s / factor`
+inline constexpr std::array<std::pair<TimeUnits, double>, 6> kTimeUnitFactors{{{TimeUnits::fs, 1e15}, {TimeUnits::ps, 1e12}, {TimeUnits::ns, 1e9}, {TimeUnits::us, 1e6}, {TimeUnits::ms, 1e3}, {TimeUnits::s, 1.}}};
+
+[[nodiscard]] constexpr double timeUnitFactor(const TimeUnits unit) {
+    const auto it = std::ranges::find(kTimeUnitFactors, unit, &std::pair<TimeUnits, double>::first);
+    return it != kTimeUnitFactors.end() ? it->second : 1.;
+}
+
 /// the sampling interval in the finest unit whose count fits the driver's `uint32_t`: streaming returns the actual interval in the
 /// requested unit, and in ps every family's sampling grid is exact (in ns the 4824A reports 12037.5 ns as 12037 ns: 40 ppm)
 [[nodiscard]] constexpr TimeInterval convertSampleRateToTimeInterval(const float sampleRate) {
     constexpr double kMaxCount = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
     if (sampleRate > 0.f) {
-        for (const auto& [unit, factor] : {std::pair{TimeUnits::ps, 1e12}, std::pair{TimeUnits::ns, 1e9}, std::pair{TimeUnits::us, 1e6}, std::pair{TimeUnits::ms, 1e3}}) {
+        for (const auto& [unit, factor] : kTimeUnitFactors | std::views::filter([](const auto& entry) { return entry.first != TimeUnits::fs && entry.first != TimeUnits::s; })) { // ps … ms
             if (const double count = factor / static_cast<double>(sampleRate); count <= kMaxCount) {
                 return {unit, static_cast<std::uint32_t>(count)};
             }
@@ -156,15 +176,13 @@ struct TimebaseLayout {
     return {TimeUnits::ms, static_cast<std::uint32_t>(kMaxCount)}; // the slowest interval the driver can be asked for
 }
 
-[[nodiscard]] constexpr float convertTimeIntervalToSampleRate(const TimeInterval timeInterval) {
-    double factor;
-    switch (timeInterval.unit) {
-    case TimeUnits::fs: factor = 1e15; break;
-    case TimeUnits::ps: factor = 1e12; break;
-    case TimeUnits::ns: factor = 1e9; break;
-    case TimeUnits::us: factor = 1e6; break;
-    case TimeUnits::ms: factor = 1e3; break;
-    default: factor = 1.; break;
+[[nodiscard]] constexpr float convertTimeIntervalToSampleRate(const TimeInterval timeInterval) { return timeInterval.interval == 0 ? 1.f : static_cast<float>(timeUnitFactor(timeInterval.unit) / static_cast<double>(timeInterval.interval)); }
+
+/// the driver's value for `type` in a family's `kWaveTypes` table; the built-in waveforms only (not `Arbitrary`)
+template<typename TWaveType, std::size_t N>
+[[nodiscard]] constexpr std::optional<TWaveType> toWaveType(const std::array<std::pair<SignalType, TWaveType>, N>& table, const SignalType type) {
+    if (const auto it = std::ranges::find(table, type, &std::pair<SignalType, TWaveType>::first); it != table.end()) {
+        return it->second;
     }
     return timeInterval.interval == 0 ? 1.f : static_cast<float>(factor / static_cast<double>(timeInterval.interval));
 }
@@ -202,6 +220,11 @@ concept PicoscopeImplementationLike = requires(T picoScopeImpl, PICO_STATUS stat
     { picoScopeImpl.setNoOfCaptures(ui32) } -> std::same_as<PICO_STATUS>;
     { picoScopeImpl.setSimpleTrigger(i16, std::declval<typename T::ChannelType>(), i16, std::declval<typename T::ThresholdDirectionType>(), ui32, i16) } -> std::same_as<PICO_STATUS>;
     { picoScopeImpl.uncertainty() } -> std::same_as<float>;
+    { picoScopeImpl.setSigGenBuiltIn(i32, ui32, std::declval<SignalType>(), .0, ui32, std::declval<SigGenTrigger>()) } -> std::same_as<PICO_STATUS>;
+    { picoScopeImpl.setSigGenArbitrary(i32, ui32, ui32, std::declval<std::span<int16_t>>(), ui32, std::declval<SigGenTrigger>()) } -> std::same_as<PICO_STATUS>;
+    { picoScopeImpl.sigGenFrequencyToPhase(.0, ui32, &ui32) } -> std::same_as<PICO_STATUS>;
+    { picoScopeImpl.sigGenArbitraryMinMaxValues(&i16, &i16, &ui32, &ui32) } -> std::same_as<PICO_STATUS>;
+    { picoScopeImpl.sigGenSoftwareControl(i16) } -> std::same_as<PICO_STATUS>;
     requires requires {
         T::kNDigitalChannels == 0 || requires {
             { picoScopeImpl.setDigitalPorts() } -> std::same_as<PICO_STATUS>;
@@ -240,19 +263,23 @@ struct TriggerConfig {
 /**
  * One PicoScope unit, shared by every block that names its serial (an acquisition and a signal generator): the driver handle,
  * its asynchronous open, and the lock every driver call holds (the driver accepts one call at a time, `PICO_DRIVER_FUNCTION`).
- * A driver callback must not take `mutex`. Found through `detail::UnitRegistry`; the last holder closes the unit.
+ * A driver callback must not take `mutex`. Found through `detail::UnitRegistry`; the last holder closes the unit. One lock per unit
+ * assumes the driver's one-call rule holds per handle (unverified for two PicoScopes in one process).
  */
 template<PicoscopeImplementationLike TPSImpl>
 struct PicoscopeUnit {
-    std::mutex        mutex;
-    TPSImpl           driver{};
-    std::string       serial; // as requested; empty: the first unit the driver finds
-    DeviceInformation info;
-    std::int16_t      maxValue     = std::numeric_limits<std::int16_t>::max();
-    std::int16_t      openStatus   = 0;
-    std::int16_t      openProgress = 0;
-    std::int16_t      openComplete = 0;
-    bool              acquiring    = false; // an acquisition (`PicoscopeWrapper`) holds the unit
+    std::mutex                           mutex;
+    TPSImpl                              driver{};
+    std::string                          serial; // as requested; empty: the first unit the driver finds
+    DeviceInformation                    info;
+    std::int16_t                         maxValue     = std::numeric_limits<std::int16_t>::max();
+    std::int16_t                         openStatus   = 0;
+    std::int16_t                         openProgress = 0;
+    std::int16_t                         openComplete = 0;
+    bool                                 acquiring    = false; // an acquisition (`PicoscopeWrapper`) holds the unit
+    bool                                 generating   = false; // a signal generator (`PicoscopeSignalGenerator`) holds the unit
+    std::function<PICO_STATUS(TPSImpl&)> pendingGenerator;     // a generator setting the driver refuses while acquiring (`PICO_BUSY`; 4824A: any change of the setting in effect): applied while the acquisition pauses, or once it stopped
+    std::optional<PICO_STATUS>           generatorStatus;      // the outcome of the pending setting, for the generator
 
     explicit PicoscopeUnit(std::string_view serial_) : serial(serial_) {}
     PicoscopeUnit(const PicoscopeUnit&)            = delete;
@@ -303,7 +330,9 @@ struct PicoscopeUnit {
 };
 
 namespace detail {
-/// the units of one family that are held, by serial: the shape of GR4's `soapy::detail::DeviceRegistry`
+/// the units of one family that are held, by serial: the shape of GR4's `soapy::detail::DeviceRegistry`. A block naming a serial while
+/// another, given an empty serial, is still opening that PicoScope opens it a second time (the driver refuses): name a shared PicoScope
+/// the same way in every block
 template<PicoscopeImplementationLike TPSImpl>
 struct UnitRegistry {
     static std::mutex& mutex() {
@@ -372,6 +401,10 @@ class PicoscopeWrapper {
                     return res;
                 }
             }
+            if (scope._pauseStart) { // estimated: the pause's duration at the actual rate
+                scope._samplesLostToPauses += static_cast<std::uint64_t>(std::llround(std::chrono::duration<double>(std::chrono::steady_clock::now() - *scope._pauseStart).count() * static_cast<double>(actualFreq)));
+                scope._pauseStart.reset();
+            }
             struct Ctx {
                 StreamingAcquisitionContext& ctx;
                 const HandlerT&              handler;
@@ -401,6 +434,8 @@ class PicoscopeWrapper {
             });
             if (const PICO_STATUS res = scope._unit->driver.getStreamingLatestValues(streamingReadyCallback, &valueContext); res != PICO_OK && res != PICO_BUSY) { // busy: no data ready yet (a 4824A under load), polled again next time
                 return std::unexpected(Error(res));
+            } else if (res == PICO_OK) {
+                scope._lastFetch = std::chrono::steady_clock::now();
             }
             return {};
         }
@@ -477,8 +512,9 @@ class PicoscopeWrapper {
                 if (res != PICO_OK) {
                     return std::unexpected(Error(res));
                 }
-                actualFreq = detail::convertTimeIntervalToSampleRate(timeInterval);
-                started    = true;
+                scope._lastFetch = std::chrono::steady_clock::now(); // the device acquires from here on
+                actualFreq       = detail::convertTimeIntervalToSampleRate(timeInterval);
+                started          = true;
                 if (scope._verbose) {
                     std::println("actualFreq:{}, timeInterval:{}, units:{}", actualFreq, timeInterval.interval, magic_enum::enum_name(timeInterval.unit));
                 }
@@ -518,6 +554,7 @@ class PicoscopeWrapper {
             }
             if (!started) {
                 if (scope._running) {
+                    scope._unit->applyPendingGenerator(); // not armed: the device takes it
                     if (auto result = start(); !result) {
                         return result;
                     }
@@ -591,7 +628,8 @@ class PicoscopeWrapper {
                 nCapturesCompleted = 0U;
                 nCapturesProcessed = 0U;
                 if (scope._running) {
-                    std::ignore = start(); // re-arm for next acquisition
+                    scope._unit->applyPendingGenerator(); // between acquisitions: the device takes it
+                    std::ignore = start();                // re-arm for next acquisition
                 }
             }
             return {};
@@ -712,10 +750,14 @@ class PicoscopeWrapper {
     AcquisitionMode                         _acquisitionMode = AcquisitionMode::Streaming;
 
     using ChannelConfigType = std::array<std::pair<bool, ChannelConfig>, TPSImpl::kNAnalogChannels>;
-    ChannelConfigType _channelConfig{};
-    TriggerConfig     _triggerConfig;
-    bool              _restartAcquisition = false;
-    bool              _running            = true;
+    ChannelConfigType              _channelConfig{};
+    std::pair<bool, TriggerConfig> _triggerConfig{true, TriggerConfig{}}; // modified, config
+    bool                           _restartAcquisition = false;
+
+    std::optional<std::chrono::steady_clock::time_point> _pauseStart;               // the acquisition paused for a generator setting
+    std::uint64_t                                        _samplesLostToPauses = 0U; // streaming: not acquired during those pauses
+    std::chrono::steady_clock::time_point                _lastFetch;                // streaming: the last poll that fetched what the device had acquired
+    bool                                                 _running = true;
 
     static constexpr std::size_t          kMaxErrors   = 3UZ;                            // retries before `poll()` gives up
     static constexpr auto                 kRetryPeriod = std::chrono::milliseconds(500); // the wait between retries
@@ -998,27 +1040,35 @@ public:
             _errorCount = 0;
             return {}; // acquisition not yet started
         }
-        if (std::holds_alternative<StreamingAcquisitionContext>(_activeContext)) {
-            const auto result = std::get<StreamingAcquisitionContext>(_activeContext).poll(fn);
-            if (!result.has_value()) {
-                return handleError(result.error());
+        if (_unit->pendingGenerator && std::holds_alternative<StreamingAcquisitionContext>(_activeContext)) { // the driver changes the generator's waveform only while idle
+            auto&      streaming    = std::get<StreamingAcquisitionContext>(_activeContext);
+            const bool wasStreaming = streaming.started;
+            if (const auto stopped = streaming.stop(); !stopped.has_value()) {
+                return handleError(stopped.error());
             }
-            _errorCount = 0;
-            return result;
-        }
-        if (std::holds_alternative<TriggeredAcquisitionContext>(_activeContext)) {
-            const auto result = std::get<TriggeredAcquisitionContext>(_activeContext).poll(fn);
-            if (!result.has_value()) {
-                return handleError(result.error());
+            _unit->applyPendingGenerator();
+            if (wasStreaming) {
+                _pauseStart = _lastFetch; // what the device acquired after the last fetch is lost too; the context's poll starts it again
             }
-            _errorCount = 0;
-            return result;
         }
-        _errorCount = 0;
-        return {};
+        return std::visit(
+            [&](auto& context) -> std::expected<void, Error> {
+                if constexpr (requires { context.poll(fn); }) {
+                    const auto result = context.poll(fn);
+                    if (!result.has_value()) {
+                        return handleError(result.error());
+                    }
+                }
+                _errorCount = 0;
+                return {};
+            },
+            _activeContext);
     }
 
     const DeviceInformation& getDeviceInfo() { return _unit->info; }
+
+    /// streaming samples not acquired while the acquisition paused for a generator setting, since the last call (estimated)
+    [[nodiscard]] std::uint64_t takeSamplesLostToPauses() { return std::exchange(_samplesLostToPauses, 0U); }
 
     /// the device's maximum ADC count (full scale), read when an acquisition starts
     [[nodiscard]] std::int16_t maxValue() const { return _unit->maxValue; }

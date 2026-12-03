@@ -3,6 +3,7 @@
 
 #include <array>
 #include <fair/picoscope/PicoscopeAPI.hpp>
+#include <span>
 
 #include <ps6000Api.h>
 
@@ -209,6 +210,34 @@ struct Picoscope6000 {
     }
 
     [[nodiscard]] PICO_STATUS driverStop() const { return ps6000Stop(_handle); }
+
+    [[nodiscard]] PICO_STATUS setSigGenBuiltIn(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, SignalType type, double frequency, uint32_t shots, SigGenTrigger trigger) const {
+        const auto waveType = detail::toWaveType(kWaveTypes, type);
+        if (!waveType) {
+            return PICO_INVALID_PARAMETER;
+        }
+        return ps6000SetSigGenBuiltInV2(_handle, offsetMicroVolts, pkToPkMicroVolts, static_cast<int16_t>(*waveType), frequency, frequency, 0., 0., PS6000_UP, PS6000_ES_OFF, shots, 0U, PS6000_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS6000_SIGGEN_SOFT_TRIG : PS6000_SIGGEN_NONE, 0);
+    }
+
+    [[nodiscard]] PICO_STATUS setSigGenArbitrary(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, uint32_t deltaPhase, std::span<int16_t> waveform, uint32_t shots, SigGenTrigger trigger) const { return ps6000SetSigGenArbitrary(_handle, offsetMicroVolts, pkToPkMicroVolts, deltaPhase, deltaPhase, 0U, 0U, waveform.data(), static_cast<int32_t>(waveform.size()), PS6000_UP, PS6000_ES_OFF, PS6000_SINGLE, shots, 0U, PS6000_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS6000_SIGGEN_SOFT_TRIG : PS6000_SIGGEN_NONE, 0); }
+
+    [[nodiscard]] PICO_STATUS sigGenFrequencyToPhase(double frequency, uint32_t bufferLength, uint32_t* phase) const { return ps6000SigGenFrequencyToPhase(_handle, frequency, PS6000_SINGLE, bufferLength, phase); }
+
+    [[nodiscard]] PICO_STATUS sigGenArbitraryMinMaxValues(int16_t* minValue, int16_t* maxValue, uint32_t* minLength, uint32_t* maxLength) const { return ps6000SigGenArbitraryMinMaxValues(_handle, minValue, maxValue, minLength, maxLength); }
+
+    [[nodiscard]] PICO_STATUS sigGenSoftwareControl(int16_t state) const { return ps6000SigGenSoftwareControl(_handle, state); }
+
+    static constexpr std::array<std::pair<SignalType, PS6000_WAVE_TYPE>, 9> kWaveTypes{{
+        {SignalType::Sine, PS6000_SINE},
+        {SignalType::Square, PS6000_SQUARE},
+        {SignalType::Triangle, PS6000_TRIANGLE},
+        {SignalType::RampUp, PS6000_RAMP_UP},
+        {SignalType::RampDown, PS6000_RAMP_DOWN},
+        {SignalType::Sinc, PS6000_SINC},
+        {SignalType::Gaussian, PS6000_GAUSSIAN},
+        {SignalType::HalfSine, PS6000_HALF_SINE},
+        {SignalType::DcVoltage, PS6000_DC_VOLTAGE},
+    }};
 
     PICO_STATUS runBlock(int32_t noOfPreTriggerSamples, int32_t noOfPostTriggerSamples, uint32_t timebase, int32_t* timeIndisposed, uint32_t segmentIndex, BlockReadyType ready, void* param) const { //
         return ps6000RunBlock(_handle, static_cast<uint32_t>(noOfPreTriggerSamples), static_cast<uint32_t>(noOfPostTriggerSamples), timebase, /* oversample, not used*/ 0, timeIndisposed, segmentIndex, ready, param);
