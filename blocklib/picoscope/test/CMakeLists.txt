@@ -19,18 +19,27 @@ function(add_ut_test TEST_NAME)
   add_test(NAME ${TEST_NAME} COMMAND ${CMAKE_CROSSCOMPILING_EMULATOR} ${CMAKE_CURRENT_BINARY_DIR}/${TEST_NAME})
 endfunction()
 
-add_ut_test_tool(qa_Picoscope)
-add_ut_test_tool(qa_PicoscopeAPI)
+# a test of attached hardware: it skips itself without the device; with one, these run one at a time (a PicoScope serves
+# one process), and a driver call that never returns fails the test after TIMEOUT_S, not the run
+function(add_ut_device_test TEST_NAME TIMEOUT_S)
+  add_ut_test(${TEST_NAME})
+  set_tests_properties(
+    ${TEST_NAME}
+    PROPERTIES RESOURCE_LOCK
+               picoscope
+               TIMEOUT
+               ${TIMEOUT_S})
+endfunction()
+
+add_ut_device_test(qa_Picoscope 900)
+set_tests_properties(qa_Picoscope PROPERTIES ENVIRONMENT QA_PICOSCOPE_RUN_ALL=1) # no prompt nobody sees
+add_ut_device_test(qa_PicoscopeAPI 600)
 add_ut_test_tool(qa_PicoscopePerformanceMonitor)
 add_ut_test(qa_TimingMatcher)
+add_ut_test(qa_PicoscopeFakeDriver)
 
 if(NOT EMSCRIPTEN AND NOT CLANG)
-  add_ut_test_tool(qa_PicoscopeTiming3000A)
-  target_link_libraries(qa_PicoscopeTiming3000A PRIVATE timing)
-  add_ut_test_tool(qa_PicoscopeTiming4000A)
-  target_link_libraries(qa_PicoscopeTiming4000A PRIVATE timing)
-  add_ut_test_tool(qa_PicoscopeTiming5000A)
-  target_link_libraries(qa_PicoscopeTiming5000A PRIVATE timing)
-  add_ut_test_tool(qa_PicoscopeTiming6000)
-  target_link_libraries(qa_PicoscopeTiming6000 PRIVATE timing)
+  add_ut_device_test(qa_PicoscopeTiming 1200) # a family's scenarios skip themselves without its PicoScope or a timing
+                                              # receiver
+  target_link_libraries(qa_PicoscopeTiming PRIVATE timing)
 endif()

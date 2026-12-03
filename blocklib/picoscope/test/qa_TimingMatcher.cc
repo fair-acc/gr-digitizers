@@ -713,4 +713,4 @@ const boost::ut::suite<"TimingMatchers"> TimingMatcherTests = [] {
 };
 } // namespace fair::picoscope::test
 
-int main() { /* tests are statically executed */ }
+int main() { return boost::ut::cfg<>.run({.report_errors = true}) ? 1 : 0; }

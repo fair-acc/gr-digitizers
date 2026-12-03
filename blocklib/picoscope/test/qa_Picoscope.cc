@@ -4,11 +4,18 @@
 #include <gnuradio-4.0/basic/ClockSource.hpp>
 #include <gnuradio-4.0/testing/TagMonitors.hpp>
 
+#include "PicoscopeTestHelper.hpp"
+
 #include <fair/picoscope/Picoscope.hpp>
 #include <fair/picoscope/Picoscope3000a.hpp>
 #include <fair/picoscope/Picoscope4000a.hpp>
 #include <fair/picoscope/Picoscope5000a.hpp>
 #include <fair/picoscope/Picoscope6000.hpp>
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
 
 using namespace std::string_literals;
 
@@ -25,43 +32,44 @@ constexpr size_t struct_size<gr::DataSet<gr::UncertainValue<float>>, 0, sizeof(g
 
 namespace fair::picoscope::test {
 
-// enumerate the picoscope types to be tested
-using PicoscopeTypes = std::tuple<Picoscope3000a, Picoscope4000a, Picoscope5000a, Picoscope6000>;
-
 template<typename T>
 using BulkTagSink = gr::testing::TagSink<T, gr::testing::ProcessFunction::USE_PROCESS_BULK>;
 
 constexpr std::size_t kMinPicoBufferSize = 65536UZ; // this is needed because otherwise even streaming buffers for UncertainValue will only get 4k buffer entries
 
+/// asks whether to run `testcase`, one answer per line; once stdin is closed (unattended run), this and all later tests run,
+/// and so do all under ctest (`QA_PICOSCOPE_RUN_ALL`): it passes its own stdin through, a terminal or an open pipe
 bool promptForTestCase(std::string_view testcase) {
     std::println("{}", testcase);
-    static bool runAll = false;
-    if (runAll) {
-        return true;
-    }
+    static bool runAll  = std::getenv("QA_PICOSCOPE_RUN_ALL") != nullptr;
     static bool runNone = false;
-    if (runNone) {
-        return false;
+    if (runAll || runNone) {
+        return runAll;
     }
     std::print("Do you want to run this test? [Y]es, [s]kip, [a]ll, [n]one: ");
-    while (true) {
-        int ch = std::getchar();
-
-        switch (ch) {
-        case 'a': runAll = true; return true;
-        case 'y':
-        case 'Y': return true;
-        case 'n': runNone = true; return false;
-        case 's': return false;
-        case '\n': return true; // if we got only the newline, it uses the default 'Y'
-        default: std::ignore = std::getchar();
+    std::fflush(stdout);
+    std::string answer;
+    while (std::getline(std::cin, answer)) {
+        if (answer.empty() || answer == "y" || answer == "Y") {
+            return true;
         }
-
-        std::print("\ninvalid choice '{}', valid choices: [Y]es, [s]kip, [a]ll, [n]one: ", static_cast<char>(ch));
-        while ((ch = std::getchar()) != '\n') {
-        } // remove superfluous characters
+        if (answer == "s") {
+            return false;
+        }
+        if (answer == "a") {
+            runAll = true;
+            return true;
+        }
+        if (answer == "n") {
+            runNone = true;
+            return false;
+        }
+        std::print("invalid choice '{}', valid choices: [Y]es, [s]kip, [a]ll, [n]one: ", answer);
+        std::fflush(stdout);
     }
-    std::println("");
+    std::println("stdin closed: running this and all following tests");
+    runAll = true;
+    return true;
 }
 
 template<gr::DataSetLike T, PicoscopeImplementationLike PicoscopeT>
@@ -308,22 +316,22 @@ const boost::ut::suite PicoscopeTests = [] {
     //    }
     //} | PicoscopeTypes{};
 
-    "streaming basics"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        testStreamingBasics<int16_t, PicoscopeT>();
-        testStreamingBasics<float, PicoscopeT>();
-        testStreamingBasics<gr::UncertainValue<float>, PicoscopeT>();
-    } | PicoscopeTypes{};
+    forEachPicoscope("streaming basics", []<PicoscopeImplementationLike TPSImpl> {
+        testStreamingBasics<int16_t, TPSImpl>();
+        testStreamingBasics<float, TPSImpl>();
+        testStreamingBasics<gr::UncertainValue<float>, TPSImpl>();
+    });
 
-    "rapid block basics"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        testRapidBlockBasic<gr::DataSet<int16_t>, PicoscopeT>(1);
-        testRapidBlockBasic<gr::DataSet<float>, PicoscopeT>(1);
-        testRapidBlockBasic<gr::DataSet<gr::UncertainValue<float>>, PicoscopeT>(1);
+    forEachPicoscope("rapid block basics", []<PicoscopeImplementationLike TPSImpl> {
+        testRapidBlockBasic<gr::DataSet<int16_t>, TPSImpl>(1);
+        testRapidBlockBasic<gr::DataSet<float>, TPSImpl>(1);
+        testRapidBlockBasic<gr::DataSet<gr::UncertainValue<float>>, TPSImpl>(1);
 
         // static_assert(vir::detail::struct_size<gr::DataSet<gr::UncertainValue<float>>> == 0);
-    } | PicoscopeTypes{};
+    });
 
-    "rapid block digital port trigger"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        if constexpr (PicoscopeT::kNDigitalChannels == 0UZ) {
+    forEachPicoscope("rapid block digital port trigger", []<PicoscopeImplementationLike TPSImpl> {
+        if constexpr (TPSImpl::kNDigitalChannels == 0UZ) {
             return;
         }
         // TODO: Skipped because it requires proper configuration and Timing card. Skipping does not work for parameterized tests: https://github.com/boost-ext/ut/issues/555
@@ -331,8 +339,8 @@ const boost::ut::suite PicoscopeTests = [] {
         // configuring the timing receiver to output pulses on IO1(2,3) for each event,
         // and connecting it to a digital input defined in `trigger_source`.
         // Implementing timing event generation directly in the test, similar to `qa_PicoscopeTiming`.
-        testRapidBlockBasic<gr::DataSet<int16_t>, PicoscopeT>(1, 1234567.f, "DI4", false);
-    } | PicoscopeTypes{};
+        testRapidBlockBasic<gr::DataSet<int16_t>, TPSImpl>(1, 1234567.f, "DI4", false);
+    });
 
     // todo: needs testing with hardware setup
     //    "streaming digital output"_test = []<PicoscopeImplementationLike PicoscopeT> { testStreamingBasics<float, PicoscopeT>(4000, true); } | picoscopeTypes{};
@@ -340,10 +348,10 @@ const boost::ut::suite PicoscopeTests = [] {
     // todo: needs testing with hardware setup
     //    "rapid block digital output"_test = []<PicoscopeImplementationLike PicoscopeT> { testRapidBlockBasic<gr::DataSet<float>, PicoscopeT>(1, 4000, "", true); } | picoscopeTypes{};
 
-    "rapid block multiple captures"_test = []<PicoscopeImplementationLike PicoscopeT> { testRapidBlockBasic<DataSet<float>, PicoscopeT>(3); } | PicoscopeTypes{};
+    forEachPicoscope("rapid block multiple captures", []<PicoscopeImplementationLike TPSImpl> { testRapidBlockBasic<DataSet<float>, TPSImpl>(3); });
 
-    "rapid block 3 channels"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        if (!promptForTestCase(std::format("rapid block 3 channels: {}", gr::meta::type_name<PicoscopeT>()))) {
+    forEachPicoscope("rapid block 3 channels", []<PicoscopeImplementationLike TPSImpl> {
+        if (!promptForTestCase(std::format("rapid block 3 channels: {}", gr::meta::type_name<TPSImpl>()))) {
             return;
         }
         constexpr gr::Size_t kPreSamples   = 33;
@@ -410,9 +418,9 @@ const boost::ut::suite PicoscopeTests = [] {
                 expect(eq(sinkD._samples[iC].signal_values.size(), 0UZ));
             }
         }
-    } | PicoscopeTypes{};
+    });
 
-    "rapid block continuous"_test = []<PicoscopeImplementationLike PicoscopeT> {
+    forEachPicoscope("rapid block continuous", []<PicoscopeImplementationLike PicoscopeT> {
         if (!promptForTestCase(std::format("rapid block continuous: {}", gr::meta::type_name<PicoscopeT>()))) {
             return;
         }
@@ -483,7 +491,7 @@ const boost::ut::suite PicoscopeTests = [] {
         for (auto& sample : sinkA._samples) {
             expect(eq(sample.signal_values.size(), kTotalSamples));
         }
-    } | PicoscopeTypes{};
+    });
 
     "tagContainsTrigger"_test = [] {
         std::println("tagContainsTrigger");
@@ -517,7 +525,7 @@ const boost::ut::suite PicoscopeTests = [] {
         testCase(true, "trigger1", "trigger1", "", false);     // no ctx key in tag.map
     };
 
-    "rapid block arm/disarm trigger"_test = []<PicoscopeImplementationLike PicoscopeT> {
+    forEachPicoscope("rapid block arm/disarm trigger", []<PicoscopeImplementationLike PicoscopeT> {
         if (!promptForTestCase(std::format("rapid block arm/disarm trigger: {}", gr::meta::type_name<PicoscopeT>()))) {
             return;
         }
@@ -605,9 +613,9 @@ const boost::ut::suite PicoscopeTests = [] {
         for (auto& sample : sinkA._samples) {
             expect(eq(sample.signal_values.size(), kTotalSamples));
         }
-    } | PicoscopeTypes{};
+    });
 
-    "rapid partial captures"_test = []<PicoscopeImplementationLike PicoscopeT> {
+    forEachPicoscope("rapid partial captures", []<PicoscopeImplementationLike TPSImpl> {
         // This test verifies that if a capture is disarmed before the nCaptures triggers have been processed, we will get an update with all the
         // captures that have been captured before the dis-arm
         // For this the test arms the scope for 4500 samples at 1 kS/s, so for 4 seconds and requests 10 captures of 1005 samples => around 1 second each
@@ -708,9 +716,9 @@ const boost::ut::suite PicoscopeTests = [] {
         for (auto& sample : sinkA._samples) {
             expect(eq(sample.signal_values.size(), kTotalSamples));
         }
-    } | PicoscopeTypes{}; //| std::tuple<Picoscope3000a>{}; //
+    });
 };
 
 } // namespace fair::picoscope::test
 
-int main() { /* tests are statically executed */ }
+int main() { return boost::ut::cfg<>.run({.report_errors = true}) ? 1 : 0; }
