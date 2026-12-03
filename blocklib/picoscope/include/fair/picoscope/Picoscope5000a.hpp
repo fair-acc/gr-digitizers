@@ -33,7 +33,7 @@ struct Picoscope5000a {
 
     static constexpr RatioModeType kRatioNone{PS5000A_RATIO_MODE_NONE};
 
-    static constexpr std::array<std::pair<ChannelName, ChannelType>, 8> kOutputs{{
+    static constexpr std::array<std::pair<ChannelName, ChannelType>, 6> kOutputs{{
         {ChannelName::A, PS5000A_CHANNEL_A},
         {ChannelName::B, PS5000A_CHANNEL_B},
         {ChannelName::C, PS5000A_CHANNEL_C},
@@ -70,101 +70,17 @@ struct Picoscope5000a {
     }
 
     [[nodiscard]] constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) const {
-        // https://www.picotech.com/download/manuals/picoscope-5000-series-a-api-programmers-guide.pdf, page 28
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 8-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     0        | 1 ns                                 | 1 GHz (only one channel enabled)  |
-        // |     1        | 2 ns                                 | 500 MHz                           |
-        // |     2        | 4 ns                                 | 250 MHz                           |
-        // |  3 ... 2^32-1| (n–2) / 125,000,000                  | 125 MHz / (n-2)                   |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 12-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     1        | 2 ns                                 | 500 MHz (only one channel enabled)|
-        // |     2        | 4 ns                                 | 250 MHz                           |
-        // |     3        | 8 ns                                 | 125 MHz                           |
-        // |  4 ... 2^32-2| (n–3) / 62,500,000                   | 62.5 MHz / (n-3)                  |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 14-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     3        | 8 ns                                 | 125 MHz (single channel)          |
-        // |  4 ... 2^32-1| (n–2) / 125,000,000                  | 125 MHz / (n-2)                   |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 15-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     3        | 8 ns                                 | 125 MHz (up to two channels)      |
-        // |  4 ... 2^32-1| (n–2) / 125,000,000                  | 125 MHz / (n-2)                   |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 16-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     4        | 16 ns                                | 62.5 MHz (one channel enabled)    |
-        // |  5 ... 2^32-2| (n–3) / 62,500,000                   | 62.5 MHz / (n-3)                  |
-        // -----------------------------------------------------------------------------------------------------------------------
+        // picoscope-5000-series-a-api-programmers-guide.pdf, p. 28: the timebase table depends on the ADC resolution
         DeviceResolutionType deviceResolution;
         if (const auto status = getDeviceResolution(&deviceResolution); status != PICO_OK) {
             return std::unexpected(Error(status));
         }
-
         switch (deviceResolution) {
-        case PS5000A_DR_8BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 1.e9f) {
-                return TimebaseResult{0, 1.e9f};
-            } else if (desiredFreq >= 500.e6f) {
-                return TimebaseResult{1, 500.e6f};
-            } else if (desiredFreq >= 250.e6f) {
-                return TimebaseResult{2, 250.e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((125.e6f / desiredFreq) + 2); // n = (125 MHz / f_S) + 2;
-            const float actualFreq = 125.e6f / static_cast<float>(timebase - 2);
-            return TimebaseResult{timebase, actualFreq};
-        }
-
-        case PS5000A_DR_12BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 500.e6f) {
-                return TimebaseResult{1, 500.e6f};
-            } else if (desiredFreq >= 250.e6f) {
-                return TimebaseResult{2, 250.e6f};
-            } else if (desiredFreq >= 125.e6f) {
-                return TimebaseResult{3, 125.e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((62.5e6f / desiredFreq) + 3.f); // n = (62.5 MHz / f_S) + 3
-            const float actualFreq = 62.5e6f / static_cast<float>(timebase - 3);
-            return TimebaseResult{timebase, actualFreq};
-        }
-
+        case PS5000A_DR_8BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 0U, .nLinear = 3U, .linearClock = 125e6, .linearOffset = 2}, desiredFreq);
+        case PS5000A_DR_12BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 1U, .nLinear = 4U, .linearClock = 62.5e6, .linearOffset = 3}, desiredFreq);
         case PS5000A_DR_14BIT:
-        case PS5000A_DR_15BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 125.e6f) {
-                return TimebaseResult{3, 125.e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((125.e6f / desiredFreq) + 2); // n = (125 MHz / f_S) + 2
-            const float actualFreq = 125.e6f / static_cast<float>(timebase - 2);
-            return TimebaseResult{timebase, actualFreq};
-        }
-
-        case PS5000A_DR_16BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 62.5e6f) {
-                return TimebaseResult{4, 62.5e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((62.5e6f / desiredFreq) + 3); // n = (62.5 MHz / f_S) + 3
-            const float actualFreq = 62.5e6f / static_cast<float>(timebase - 3);
-            return TimebaseResult{timebase, actualFreq};
-        }
+        case PS5000A_DR_15BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 3U, .nLinear = 3U, .linearClock = 125e6, .linearOffset = 2}, desiredFreq);
+        case PS5000A_DR_16BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 4U, .nLinear = 4U, .linearClock = 62.5e6, .linearOffset = 3}, desiredFreq);
         }
         return std::unexpected(Error(std::format("Unsupported device resolution: {}", static_cast<int>(deviceResolution))));
     }

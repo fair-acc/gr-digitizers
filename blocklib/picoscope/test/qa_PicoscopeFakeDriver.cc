@@ -1,13 +1,32 @@
 #include <boost/ut.hpp>
 
+#include <gnuradio-4.0/Graph.hpp>
+#include <gnuradio-4.0/Scheduler.hpp>
+#include <gnuradio-4.0/testing/TagMonitors.hpp>
+
 #include "FakePicoscope.hpp"
 
+#include <fair/picoscope/Picoscope.hpp>
+#include <fair/picoscope/Picoscope3000a.hpp>
 #include <fair/picoscope/Picoscope4000a.hpp>
+#include <fair/picoscope/Picoscope6000.hpp>
 
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <format>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
 #include <span>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <type_traits>
 #include <vector>
 
 /**
@@ -17,7 +36,9 @@
 namespace fair::picoscope::test {
 
 using Fake4000a = FakePicoscope<Picoscope4000a>;
+using Fake3000a = FakePicoscope<Picoscope3000a>; // a family with digital ports (MSO)
 static_assert(PicoscopeImplementationLike<Fake4000a>);
+static_assert(PicoscopeImplementationLike<Fake3000a>);
 
 constexpr std::size_t kChannelB = 1UZ;
 constexpr std::size_t kChannelD = 3UZ;
@@ -38,6 +59,276 @@ std::vector<std::vector<std::int16_t>> pollWrapper(TWrapper& scope, std::size_t 
     }
     return received;
 }
+
+struct Capture {
+    std::vector<std::vector<std::int16_t>> channels; // in delivery order
+    std::int16_t                           overRange = 0;
+};
+
+/// polls a rapid-block wrapper until `nCaptures` captures were handed over (or `nPolls` polls)
+template<typename TWrapper>
+std::vector<Capture> pollCaptures(TWrapper& scope, std::size_t nCaptures, std::size_t nPolls = 1000UZ) {
+    using namespace boost::ut;
+    std::vector<Capture> captures;
+    for (std::size_t poll = 0UZ; poll < nPolls && captures.size() < nCaptures; ++poll) {
+        const auto result = scope.poll([&captures](std::span<std::span<const std::int16_t>> data, std::int16_t overRange) {
+            Capture& capture  = captures.emplace_back();
+            capture.overRange = overRange;
+            for (const auto& channel : data) {
+                capture.channels.emplace_back(channel.begin(), channel.end());
+            }
+        });
+        expect(result.has_value()) << [&] { return std::format("poll {} failed: {}", poll, result.error().getDescription()); } << fatal;
+    }
+    return captures;
+}
+
+/// `trigger_meta_info.acquisition_flags.over_range` set
+[[nodiscard]] bool isOverRange(const gr::property_map& meta) {
+    const auto details = meta.get_if<gr::property_map>(gr::tag::kTriggerMetaInfo);
+    if (!details) {
+        return false;
+    }
+    const auto flags = (*details).get_if<gr::property_map>(gr::tag::kAcquisitionFlags);
+    return flags && (*flags).value_or<bool>(std::string{kOverRangeFlag}, false);
+}
+
+/// `n_dropped_samples` by the index of the sample that carries it
+template<typename TTags>
+[[nodiscard]] std::map<std::size_t, std::uint64_t> droppedSamplesAt(const TTags& tags) {
+    std::map<std::size_t, std::uint64_t> dropped;
+    for (const auto& tag : tags) {
+        if (const auto n = tag.map.template get_if<gr::Size_t>(gr::tag::kNDroppedSamples)) {
+            dropped[tag.index] += *n;
+        }
+    }
+    return dropped;
+}
+
+/// the device's sample counter of each received sample: the first one's, then counting on across each `n_dropped_samples` tag
+template<typename TTags>
+[[nodiscard]] std::vector<std::uint64_t> deviceSampleCounters(std::span<const std::int16_t> samples, const TTags& tags) {
+    const std::map<std::size_t, std::uint64_t> dropped = droppedSamplesAt(tags);
+    std::vector<std::uint64_t>                 counters;
+    counters.reserve(samples.size());
+    for (std::size_t i = 0UZ; i < samples.size(); ++i) {
+        const auto drop = dropped.find(i);
+        counters.push_back(i == 0UZ ? decodeSample(samples[0]).rest : counters.back() + 1U + (drop == dropped.end() ? 0U : drop->second));
+    }
+    return counters;
+}
+
+/// discontinuities in a stream of encoded samples (`rest` = device counter modulo 4096) that no `n_dropped_samples` tag at the same
+/// index explains with its count
+template<typename TTags>
+[[nodiscard]] std::size_t unexplainedGaps(std::span<const std::int16_t> samples, const TTags& tags) {
+    const std::map<std::size_t, std::uint64_t> dropped     = droppedSamplesAt(tags);
+    std::size_t                                unexplained = 0UZ;
+    for (std::size_t i = 1UZ; i < samples.size(); ++i) {
+        const auto          drop     = dropped.find(i);
+        const std::uint64_t expected = (decodeSample(samples[i - 1UZ]).rest + 1U + (drop == dropped.end() ? 0U : drop->second)) % 4096U;
+        unexplained += decodeSample(samples[i]).rest != expected ? 1UZ : 0UZ;
+    }
+    return unexplained;
+}
+
+/// logs like `TagSink`, but stops once for `stall_ms` after `stall_after` samples: a consumer that falls behind
+template<typename T>
+struct StallingSink : gr::Block<StallingSink<T>> {
+    gr::PortIn<T> in;
+    gr::Size_t    stall_after = 100'000U;
+    gr::Size_t    stall_ms    = 1000U;
+
+    GR_MAKE_REFLECTABLE(StallingSink, in, stall_after, stall_ms);
+
+    std::vector<T>                      _samples;
+    std::vector<gr::testing::OwningTag> _tags;
+    bool                                _stalled = false;
+
+    gr::work::Status processBulk(gr::InputSpanLike auto& input) {
+        for (const auto& [relIndex, tagMapRef] : input.tags()) {
+            _tags.push_back({_samples.size() + static_cast<std::size_t>(std::max<std::ptrdiff_t>(relIndex, 0)), gr::property_map(tagMapRef.get())});
+        }
+        _samples.insert(_samples.end(), input.begin(), input.end());
+        if (!_stalled && _samples.size() >= stall_after) {
+            _stalled = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms)); // the consumer is busy elsewhere
+        }
+        return gr::work::Status::OK;
+    }
+};
+
+template<typename T>
+using BulkTagSink = gr::testing::TagSink<T, gr::testing::ProcessFunction::USE_PROCESS_BULK>;
+
+/// publishes each burst of timing tags, once the test released it, in one span with one tag per sample: the block reads a burst as one batch
+struct TimingBursts : gr::Block<TimingBursts> {
+    struct Control {
+        std::vector<std::vector<gr::property_map>> bursts; // set before the graph runs
+        std::atomic<std::size_t>                   released{0UZ};
+        std::atomic<std::size_t>                   sent{0UZ};
+
+        void release() { ++released; }
+    };
+
+    gr::PortOut<std::uint8_t> out;
+
+    GR_MAKE_REFLECTABLE(TimingBursts, out);
+
+    std::shared_ptr<Control> _control = std::make_shared<Control>();
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
+        const std::size_t next = _control->sent.load();
+        if (next >= _control->released.load() || next >= _control->bursts.size() || outSpan.size() < _control->bursts[next].size()) {
+            outSpan.publish(0UZ);
+            return gr::work::Status::OK;
+        }
+        const auto& burst = _control->bursts[next];
+        for (std::size_t i = 0UZ; i < burst.size(); ++i) {
+            outSpan[i] = std::uint8_t{0};
+            outSpan.publishTag(burst[i], i);
+        }
+        outSpan.publish(burst.size());
+        _control->sent.store(next + 1UZ);
+        return gr::work::Status::OK;
+    }
+};
+
+/// timing events every `_periodNs`, the first `_firstNs` after the real-time simulated device started streaming; each event's tag reaches `timingIn` `_latencyNs` after it
+struct LatentTimingSource : gr::Block<LatentTimingSource> {
+    gr::PortOut<std::uint8_t> out;
+    GR_MAKE_REFLECTABLE(LatentTimingSource, out);
+
+    std::int64_t                _firstNs   = 50'000'000;
+    std::int64_t                _periodNs  = 20'000'000;
+    std::int64_t                _latencyNs = 2'000'000;
+    std::size_t                 _nEvents   = 20UZ;
+    std::size_t                 _next      = 0UZ;
+    std::optional<std::int64_t> _streamStartNs; // system time of device sample 0
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!_streamStartNs) {
+            FakeDevice&      device = fakeDevice();
+            std::scoped_lock lock(device.mutex);
+            if (!device.state.streaming) {
+                outSpan.publish(0UZ);
+                return gr::work::Status::OK;
+            }
+            _streamStartNs = now - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - device.state.streamStart).count();
+        }
+        std::size_t n = 0UZ;
+        for (; _next < _nEvents && n < outSpan.size() && now >= eventNs(_next) + _latencyNs; ++_next, ++n) {
+            const auto event = static_cast<std::uint64_t>(eventNs(_next));
+            outSpan[n]       = std::uint8_t{1};
+            outSpan.publishTag(gr::property_map{{gr::tag::kTriggerName, std::format("EVT_{}", _next)}, {gr::tag::kTriggerTime, event}, {gr::tag::kTriggerOffset, 0.0f}, //
+                                   {gr::tag::kTriggerMetaInfo, gr::property_map{{gr::tag::kLocalTime, event + static_cast<std::uint64_t>(_latencyNs)}, {"HW-TRIGGER", true}}}},
+                n);
+        }
+        outSpan.publish(n);
+        return gr::work::Status::OK;
+    }
+
+    [[nodiscard]] std::int64_t eventNs(std::size_t k) const { return *_streamStartNs + _firstNs + static_cast<std::int64_t>(k) * _periodNs; }
+};
+
+constexpr std::size_t kBlockBufferSize = 131072UZ; // at 1 MS/s: the 40 ms hold-back, a driver chunk and room for a consumer under load // `Picoscope::start()` asks for at least 10000 samples per streaming port
+
+/// a Picoscope block on the simulated driver, every analog output and `digitalOut` connected to a logging sink;
+/// with `timingTags`, a tag source drives `timingIn` with `nTimingSamples` samples carrying them
+template<typename T, typename TPSImpl = Fake4000a>
+struct BlockHarness {
+    using TBlock = Picoscope<T, TPSImpl>;
+
+    gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multiThreaded>                  scheduler;
+    TBlock*                                                                               picoscope = nullptr;
+    std::array<BulkTagSink<T>*, TPSImpl::kNAnalogChannels>                                sinks{};
+    BulkTagSink<typename TBlock::TDigitalOutput>*                                         digitalSink  = nullptr;
+    gr::testing::TagSource<std::uint8_t, gr::testing::ProcessFunction::USE_PROCESS_BULK>* timingSource = nullptr;
+
+    explicit BlockHarness(gr::property_map settings, std::vector<gr::testing::OwningTag> timingTags = {}, gr::Size_t nTimingSamples = 0U, const std::function<void(gr::Graph&, TBlock&)>& addBlocks = {}) {
+        using namespace boost::ut;
+        constexpr std::size_t kBufferSize = gr::DataSetLike<T> ? 64UZ : kBlockBufferSize;
+        gr::Graph             graph;
+        picoscope = std::addressof(graph.emplaceBlock<TBlock>(std::move(settings)));
+        for (std::size_t i = 0UZ; i < sinks.size(); ++i) {
+            sinks[i] = std::addressof(graph.emplaceBlock<BulkTagSink<T>>({{"log_samples", true}, {"log_tags", true}}));
+            expect(graph.connect(*picoscope, gr::PortDefinition(std::format("out#{}", i)), *sinks[i], gr::PortDefinition("in"), gr::EdgeParameters{.minBufferSize = kBufferSize}).has_value()) << fatal;
+        }
+        digitalSink = std::addressof(graph.emplaceBlock<BulkTagSink<typename TBlock::TDigitalOutput>>({{"log_samples", true}, {"log_tags", false}}));
+        expect(graph.connect<"digitalOut", "in">(*picoscope, *digitalSink, gr::EdgeParameters{.minBufferSize = kBufferSize}).has_value()) << fatal;
+        if (!timingTags.empty() || nTimingSamples > 0U) {
+            timingSource        = std::addressof(graph.emplaceBlock<gr::testing::TagSource<std::uint8_t, gr::testing::ProcessFunction::USE_PROCESS_BULK>>({{"n_samples_max", nTimingSamples}, {"mark_tag", false}}));
+            timingSource->_tags = std::move(timingTags);
+            expect(graph.connect<"out", "timingIn">(*timingSource, *picoscope).has_value()) << fatal;
+        }
+        if (addBlocks) {
+            addBlocks(graph, *picoscope);
+        }
+        std::ignore                    = scheduler.exchange(std::move(graph));
+        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light; // scheduler-driven housekeeping clears DataSet slots a downstream sink is still copying (GR4 race, intermittent SIGSEGV)
+    }
+
+    void run() {
+        using namespace boost::ut;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::RUNNING).has_value()) << fatal;
+    }
+
+    void stop() {
+        using namespace boost::ut;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
+        expect(awaitCondition(std::chrono::seconds(5), [this] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << "the scheduler did not stop" << fatal;
+    }
+
+    [[nodiscard]] bool awaitSamples(std::size_t output, std::size_t nSamples) const {
+        return awaitCondition(std::chrono::seconds(5), [this, output, nSamples] { return static_cast<std::size_t>(sinks[output]->_nSamplesProduced) >= nSamples; });
+    }
+};
+
+[[nodiscard]] bool hasSampleRateTag(const BulkTagSink<std::int16_t>& sink, std::size_t index, float sampleRate) {
+    return std::ranges::any_of(sink._tags, [&](const auto& tag) { return tag.index == index && tag.map.contains(gr::tag::kSampleRate) && tag.map.template value_or<float>(gr::tag::kSampleRate, 0.f) == sampleRate; });
+}
+
+const boost::ut::suite<"timebase: nearest sampling interval"> timebaseTests = [] {
+    using namespace boost::ut;
+    struct Case {
+        std::string_view family;
+        float            requested;
+        std::uint32_t    timebase; // expected, from the programmer's guide tables
+        double           actual;   // Hz
+    };
+    const auto check = [](const Case& c, const std::expected<TimebaseResult, Error>& result) {
+        expect(result.has_value() >> fatal) << c.family;
+        expect(eq(result->timebase, c.timebase)) << std::format("{} at {} Hz", c.family, c.requested);
+        expect(le(std::abs(static_cast<double>(result->actualFreq) - c.actual), c.actual * 1e-6)) << std::format("{} at {} Hz: actual {} Hz", c.family, c.requested, result->actualFreq);
+    };
+
+    "4000A: tS = (n + 1) / 80 MHz, nearest interval, clamped to the 32-bit timebase"_test = [&] {
+        for (const Case& c : {Case{"4000A", 80e6f, 0U, 80e6}, Case{"4000A", 20e6f, 3U, 20e6}, Case{"4000A", 1234567.f, 64U, 1230769.230769}, Case{"4000A", 83000.f, 963U, 82987.551867}, Case{"4000A", 1000.f, 79999U, 1000.}, Case{"4000A", 0.01f, 4294967295U, 0.018626451}}) {
+            check(c, Picoscope4000a::convertSampleRateToTimebase(c.requested));
+        }
+    };
+
+    "3000A: 2^n / 1 GHz below n = 3, (n - 2) / 125 MHz from n = 3"_test = [&] {
+        for (const Case& c : {Case{"3000A", 1e9f, 0U, 1e9}, Case{"3000A", 600e6f, 1U, 500e6}, Case{"3000A", 200e6f, 2U, 250e6}, Case{"3000A", 1e6f, 127U, 1e6}, Case{"3000A", 0.01f, 4294967295U, 0.029103830}}) {
+            check(c, Picoscope3000a::convertSampleRateToTimebase(c.requested));
+        }
+    };
+
+    "6000: 2^n / 5 GHz below n = 5, (n - 4) / 156.25 MHz from n = 5"_test = [&] {
+        for (const Case& c : {Case{"6000", 5e9f, 0U, 5e9}, Case{"6000", 200e6f, 5U, 156.25e6}, Case{"6000", 1e6f, 160U, 1001602.564103}}) {
+            check(c, Picoscope6000::convertSampleRateToTimebase(c.requested));
+        }
+    };
+
+    "5000A 12-bit layout: 2^n / 1 GHz for n = 1..3, (n - 3) / 62.5 MHz from n = 4"_test = [&] {
+        constexpr detail::TimebaseLayout kLayout{.fastClock = 1e9, .nFirst = 1U, .nLinear = 4U, .linearClock = 62.5e6, .linearOffset = 3};
+        for (const Case& c : {Case{"5000A 12-bit", 1e9f, 1U, 500e6}, Case{"5000A 12-bit", 200e6f, 2U, 250e6}, Case{"5000A 12-bit", 400e3f, 159U, 400641.025641}}) {
+            check(c, detail::nearestTimebase(kLayout, c.requested));
+        }
+    };
+};
 
 const boost::ut::suite<"fake driver: PicoscopeWrapper"> wrapperTests = [] {
     using namespace boost::ut;
@@ -84,6 +375,843 @@ const boost::ut::suite<"fake driver: PicoscopeWrapper"> wrapperTests = [] {
             }
         }
     };
+
+    "rapid block with one channel acquired disables the others and has a segment's whole memory for its capture"_test = [] {
+        // a segment's memory is shared by the enabled channels; at power-on all eight are enabled
+        constexpr std::size_t kPre = 1000UZ, kPost = 4000UZ;
+        fakeDevice().reset({.memorySamples = 8000U});
+        PicoscopeWrapper<Fake4000a> scope("", false);
+        scope.configureChannel(kChannelB, ChannelConfig{.enable = true});
+        scope.startTriggeredAcquisition(1e6f, kPre, kPost, 1UZ, [] {});
+
+        const auto received = pollWrapper(scope, 100UZ, [](const auto& data) { return !data.empty() && !data[0].empty(); });
+
+        expect(eq(received.size(), 1UZ) >> fatal);
+        expect(eq(received[0].size(), kPre + kPost));
+        const auto& channels = fakeDevice().state.channels;
+        for (int channel = 0; channel < static_cast<int>(Fake4000a::kNAnalogChannels); ++channel) {
+            expect(channels.contains(channel) && channels.at(channel).enabled == (channel == static_cast<int>(kChannelB))) << std::format("channel {}", channel);
+        }
+    };
+
+    "rapid block rejects a capture larger than each enabled channel's share of a segment, naming the share"_test = [] {
+        fakeDevice().reset({.memorySamples = 8000U});
+        PicoscopeWrapper<Fake4000a> scope("", false);
+        scope.configureChannel(kChannelB, ChannelConfig{.enable = true});
+        scope.configureChannel(kChannelD, ChannelConfig{.enable = true});
+        scope.startTriggeredAcquisition(1e6f, 1000UZ, 4000UZ, 1UZ, [] {}); // 5000 samples per channel, 4000 each for two
+
+        std::optional<Error> error;
+        for (std::size_t poll = 0UZ; poll < 100UZ && !error; ++poll) {
+            if (const auto result = scope.poll([](std::span<std::span<const std::int16_t>>, std::int16_t) {}); !result.has_value()) {
+                error = result.error();
+            }
+        }
+        expect(error.has_value() >> fatal) << "accepted";
+        expect(error->getDescription().contains("4000 = 8000 / 2 enabled channels")) << std::format("error: {}", error->getDescription());
+        expect(eq(fakeDevice().callCount("runBlock"), 0UZ)) << "the device was armed with it";
+    };
+
+    "rapid block with three captures delivers each capture's own samples on each channel"_test = [] {
+        constexpr std::size_t kCaptures = 3UZ;
+        fakeDevice().reset();
+        PicoscopeWrapper<Fake4000a> scope("", false);
+        scope.configureChannel(kChannelB, ChannelConfig{.enable = true});
+        scope.configureChannel(kChannelD, ChannelConfig{.enable = true});
+        scope.startTriggeredAcquisition(1e6f, 10UZ, 90UZ, kCaptures, [] {});
+
+        const std::vector<Capture> captures = pollCaptures(scope, kCaptures);
+
+        expect(eq(captures.size(), kCaptures) >> fatal);
+        for (std::size_t capture = 0UZ; capture < kCaptures; ++capture) {
+            expect(eq(captures[capture].channels.size(), 2UZ) >> fatal);
+            for (const auto& [position, channel] : std::array{std::pair{0UZ, kChannelB}, std::pair{1UZ, kChannelD}}) {
+                std::size_t mismatches = 0UZ;
+                for (std::size_t i = 0UZ; i < captures[capture].channels[position].size(); ++i) {
+                    const DecodedSample sample = decodeSample(captures[capture].channels[position][i]);
+                    mismatches += (sample.channel != channel || sample.capture() != capture || sample.indexInCapture() != i) ? 1UZ : 0UZ;
+                }
+                expect(eq(mismatches, 0UZ)) << std::format("capture {} channel {}", capture, channel);
+            }
+        }
+    };
+
+    "rapid block hands each capture its own over-range bits"_test = [] {
+        constexpr std::size_t kCaptures = 3UZ;
+        fakeDevice().reset({.captureOverRange = [](std::uint64_t capture) { return capture == 1U ? static_cast<std::int16_t>(1 << kChannelD) : std::int16_t{0}; }});
+        PicoscopeWrapper<Fake4000a> scope("", false);
+        scope.configureChannel(kChannelB, ChannelConfig{.enable = true});
+        scope.configureChannel(kChannelD, ChannelConfig{.enable = true});
+        scope.startTriggeredAcquisition(1e6f, 10UZ, 90UZ, kCaptures, [] {});
+
+        const std::vector<Capture> captures = pollCaptures(scope, kCaptures);
+
+        expect(eq(captures.size(), kCaptures) >> fatal);
+        expect(eq(captures[0].overRange, std::int16_t{0}) && eq(captures[1].overRange, static_cast<std::int16_t>(1 << kChannelD)) && eq(captures[2].overRange, std::int16_t{0}));
+    };
+
+    "rapid block stopped before its first capture completes arms again once resumed"_test = [] {
+        fakeDevice().reset({.capturesPerArm = 0U}); // the first arm never completes
+        PicoscopeWrapper<Fake4000a> scope("", false);
+        scope.configureChannel(kChannelB, ChannelConfig{.enable = true});
+        scope.startTriggeredAcquisition(1e6f, 10UZ, 90UZ, 1UZ, [] {});
+        expect(pollCaptures(scope, 1UZ, 5UZ).empty()) << "armed, nothing captured";
+        scope.setPaused(true);
+        expect(pollCaptures(scope, 1UZ, 5UZ).empty()) << "stopped with no capture";
+        {
+            std::scoped_lock lock(fakeDevice().mutex);
+            fakeDevice().config.capturesPerArm = std::numeric_limits<std::uint32_t>::max();
+        }
+        scope.setPaused(false);
+
+        expect(eq(pollCaptures(scope, 1UZ).size(), 1UZ)) << "armed again after the stop";
+        expect(ge(fakeDevice().callCount("runBlock"), 2UZ));
+    };
+
+    "rapid block with digital ports delivers each capture's own digital word"_test = [] {
+        constexpr std::size_t kCaptures = 2UZ;
+        constexpr std::size_t kSamples  = 100UZ;
+        fakeDevice().reset();
+        PicoscopeWrapper<Fake3000a> scope("", false);
+        scope.configureChannel(0UZ, ChannelConfig{.enable = true});
+        scope.startTriggeredAcquisition(1e6f, 10UZ, kSamples - 10UZ, kCaptures, [] {}, true);
+
+        const std::vector<Capture> captures = pollCaptures(scope, kCaptures);
+
+        expect(eq(captures.size(), kCaptures) >> fatal);
+        for (std::size_t capture = 0UZ; capture < kCaptures; ++capture) {
+            expect(eq(captures[capture].channels.size(), 2UZ) >> fatal) << "channel A and the digital word";
+            const auto& digital    = captures[capture].channels[1];
+            std::size_t mismatches = 0UZ;
+            for (std::size_t i = 0UZ; i < digital.size(); ++i) {
+                mismatches += static_cast<std::uint16_t>(digital[i]) != static_cast<std::uint16_t>(capture * 256U + i) ? 1UZ : 0UZ;
+            }
+            expect(eq(digital.size(), kSamples) && eq(mismatches, 0UZ)) << std::format("capture {}", capture);
+        }
+    };
+
+    "a driver that completes opening at once does not reach wrapper members that are not constructed yet"_test = [] {
+        fakeDevice().reset({.openProgressPolls = 0UZ});
+        PicoscopeWrapper<Fake4000a> scope("", false);
+        expect(scope.poll().has_value());
+        expect(eq(scope.getDeviceInfo().model, std::string{"FAKE"}));
+    };
+};
+
+const boost::ut::suite<"fake driver: Picoscope block lifecycle"> lifecycleTests = [] {
+    using namespace boost::ut;
+    const gr::property_map kStreamingSettings{{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B", "D"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}};
+
+    "a streaming block that ran and stopped is destroyed without calling into the closed driver"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        {
+            BlockHarness<std::int16_t> harness(kStreamingSettings);
+            harness.run();
+            expect(harness.awaitSamples(0UZ, 3000UZ)) << "no samples" << fatal;
+            harness.stop();
+            expect(eq(simulatedDevice().state.callsAfterClose, 0UZ)) << "driver calls after closeUnit";
+            expect(eq(simulatedDevice().callCount("closeUnit"), 1UZ));
+        }
+        expect(eq(fakeDevice().callCount("closeUnit"), 1UZ));
+    };
+
+    "the first samples the driver delivers after start reach the output"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+        expect(eq(decodeSample(harness.sinks[0]->_samples[0]).rest, 0U)) << "driver sample 0 is output sample 0";
+    };
+
+    "stopping while a poll is inside the driver closes the unit only after that poll returned"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .pollDelay = std::chrono::milliseconds(30)}); // the worker spends most of its time inside the driver
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 3000UZ)) << "no samples" << fatal;
+        harness.stop();
+        expect(eq(fakeDevice().state.callsAfterClose, 0UZ)) << "driver calls after closeUnit";
+        expect(eq(fakeDevice().callCount("closeUnit"), 1UZ));
+    };
+
+    "a driver that keeps failing makes the block report it and stop"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && nthCall >= 3UZ ? PICO_DRIVER_FUNCTION : PICO_OK; }});
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(10), [&] { return gr::lifecycle::isShuttingDown(harness.picoscope->state()); })) << "the block did not stop";
+        expect(awaitCondition(std::chrono::seconds(5), [] { return fakeDevice().callCount("closeUnit") >= 1UZ; })) << "the unit is closed"; // `stop()` follows the state change
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return harness.sinks[0]->state() == gr::lifecycle::State::STOPPED; })) << "downstream did not receive end-of-stream";
+        harness.stop();
+    };
+
+    "a transient driver error is retried and the acquisition continues"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && (nthCall == 3UZ || nthCall == 4UZ) ? PICO_DRIVER_FUNCTION : PICO_OK; }});
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 10'000UZ)) << "no samples after the retry" << fatal;
+        expect(gr::lifecycle::isActive(harness.picoscope->state())) << "still acquiring";
+        harness.stop();
+    };
+
+    "a driver busy for several polls in a row is polled again at once: the stream continues without a gap"_test = [] {
+        // a real-time device at 1 MS/s with a 0.1 s FIFO; the driver answers four polls in a row with PICO_BUSY, as a 4824A does under load
+        fakeDevice().reset({.fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && nthCall >= 50UZ && nthCall < 54UZ ? PICO_BUSY : PICO_OK; }, .deviceFifoSamples = 100'000U});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 500'000UZ)) << "the acquisition stopped" << fatal;
+        harness.stop();
+        expect(ge(fakeDevice().callCount("getStreamingLatestValues"), 54UZ)) << "the driver was busy";
+        const auto& samples = harness.sinks[0]->_samples;
+        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << "corrupted samples: the FIFO overran while the driver was not polled";
+        expect(eq(unexplainedGaps(samples, harness.sinks[1]->_samples, harness.sinks[0]->_tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
+        expect(eq(droppedSamplesAt(harness.sinks[0]->_tags).size(), 0UZ)) << "samples dropped";
+    };
+
+    "a block acquiring one channel disables the others, so the device streams at a rate it sustains for one channel only"_test = [] {
+        // the device sustains 2 MS/s summed over its enabled channels; at power-on all eight are enabled
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .maxStreamingRate = 2e6});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 20'000UZ)) << "no samples: the device refused the rate" << fatal;
+        harness.stop();
+        const auto& channels = fakeDevice().state.channels;
+        for (int channel = 1; channel < static_cast<int>(Fake4000a::kNAnalogChannels); ++channel) {
+            expect(channels.contains(channel) && !channels.at(channel).enabled) << std::format("channel {} left enabled", channel);
+        }
+    };
+
+    "a model with fewer channels than its family acquires: a channel it lacks needs no disabling"_test = [] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .modelChannels = 4UZ});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 20'000UZ)) << "no samples" << fatal;
+        harness.stop();
+    };
+
+    "a streaming block reports a small output buffer only on outputs that carry data"_test = [] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        gr::Graph graph;
+        auto&     picoscope = graph.emplaceBlock<Picoscope<std::int16_t, Fake4000a>>({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto&     sinkA     = graph.emplaceBlock<BulkTagSink<std::int16_t>>({{"log_samples", false}, {"log_tags", false}});
+        auto&     sinkB     = graph.emplaceBlock<BulkTagSink<std::int16_t>>({{"log_samples", false}, {"log_tags", false}});
+        expect(graph.connect<"out#0", "in">(picoscope, sinkA, gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+        expect(graph.connect<"out#1", "in">(picoscope, sinkB, gr::EdgeParameters{.minBufferSize = 4096UZ}).has_value()) << fatal; // carries data: too small
+        // out#2..7 and digitalOut stay unconnected: they carry nothing
+
+        gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multiThreaded> scheduler;
+        gr::MsgPortIn                                                        fromScheduler;
+        expect(scheduler.msgOut.connect(fromScheduler).has_value()) << fatal;
+        std::ignore                    = scheduler.exchange(std::move(graph));
+        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::RUNNING).has_value()) << fatal;
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return sinkA._nSamplesProduced >= 5000UZ; })) << "no samples";
+        expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << fatal;
+
+        std::vector<std::string> bufferWarnings;
+        auto                     messages = fromScheduler.streamReader().get(fromScheduler.streamReader().available());
+        for (const auto& message : messages) {
+            if (!message.data.has_value() && message.data.error().message.contains("Buffer size")) {
+                bufferWarnings.push_back(message.data.error().message);
+            }
+        }
+        std::ignore         = messages.consume(messages.size());
+        const bool onlyOut1 = bufferWarnings.size() == 1UZ && bufferWarnings.front().contains("out[1]");
+        expect(onlyOut1) << std::format("{}", bufferWarnings);
+    };
+
+    "timing samples without tags are consumed, so the timing source never stalls"_test = [&] {
+        constexpr gr::Size_t kTimingSamples = 1'000'000U; // far more than the timing edge's buffer holds
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kStreamingSettings, {}, kTimingSamples);
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(10), [&] { return harness.timingSource->_nSamplesProduced >= kTimingSamples; })) << std::format("timing source stalled at {} samples", harness.timingSource->_nSamplesProduced);
+        harness.stop();
+    };
+
+    "a streaming block keeps acquiring after a finite timing source ended"_test = [&] {
+        constexpr gr::Size_t kTimingSamples = 1000U;
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kStreamingSettings, {}, kTimingSamples);
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return harness.timingSource->state() == gr::lifecycle::State::STOPPED; })) << "the timing source did not end" << fatal;
+        const std::size_t atTimingEnd = harness.sinks[0]->_nSamplesProduced;
+        expect(harness.awaitSamples(0UZ, atTimingEnd + 50'000UZ)) << std::format("acquisition stopped with the timing source at {} samples", atTimingEnd);
+        harness.stop();
+    };
+
+    "streaming output stays continuous across many wraps of the output buffer"_test = [&] {
+        constexpr std::size_t kSamples = 10UZ * kBlockBufferSize; // ten wraps; the matcher holds back timeout · fs = 10 000 samples
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, kSamples)) << "not enough samples" << fatal;
+        harness.stop();
+        expect(eq(unexplainedGaps(harness.sinks[0]->_samples, harness.sinks[0]->_tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
+    };
+
+    "a streaming block given a digital trigger its model lacks keeps acquiring, without triggers"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        gr::property_map settings = kStreamingSettings;
+        settings.insert_or_assign("trigger_source", std::string{"DI1"}); // the 4000A has no digital inputs
+        BlockHarness<std::int16_t> harness(settings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 20'000UZ)) << "the acquisition stopped";
+        harness.stop();
+    };
+
+    "a streaming block stopped and started again acquires its configured channels and opens the new run with signal info"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 5000UZ)) << "no samples in the first run" << fatal;
+        harness.stop();
+        const std::size_t firstRun = harness.sinks[0]->_nSamplesProduced;
+
+        harness.run();
+        expect(harness.awaitSamples(0UZ, firstRun + 5000UZ)) << "no samples in the second run";
+        harness.stop();
+
+        const auto& sinkB = *harness.sinks[0];
+        expect(!sinkB._samples.empty()) << "no samples in the second run" << fatal;
+        expect(eq(decodeSample(sinkB._samples[0]).channel, kChannelB)) << "out#0 carries channel B";
+        expect(hasSampleRateTag(sinkB, firstRun, 1e6f)) << "signal info on the first sample of the second run";
+    };
+
+    "changing sample_rate during a run publishes the samples acquired so far, restarts at the new rate and tags the first new sample"_test = [&] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kStreamingSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 5000UZ)) << "no samples at the first rate" << fatal;
+        gr::MsgPortOut toBlock; // as in production: the block stages the change on its own thread
+        expect(toBlock.connect(harness.picoscope->msgIn).has_value()) << fatal;
+        gr::emit<gr::message::Command::Set>(toBlock, {{"sample_rate", 2e6f}}, {.endpoint = gr::block::property::kStagedSetting, .serviceName = harness.picoscope->unique_name, .clientRequestID = "test"});
+        expect(awaitCondition(std::chrono::seconds(5), [] { return fakeDevice().callCount("runStreaming") >= 2UZ; })) << "the new rate never reached the driver";
+        const std::size_t atRestart = harness.sinks[0]->_nSamplesProduced;
+        expect(harness.awaitSamples(0UZ, atRestart + 5000UZ)) << "no samples at the new rate";
+        harness.stop();
+
+        const auto& sinkB = *harness.sinks[0];
+        expect(eq(fakeDevice().state.requestedInterval, 500'000U)) << "2 MS/s requested as 500000 ps";
+        const auto restartTag = std::ranges::find_if(sinkB._tags, [](const auto& tag) { return tag.map.template value_or<float>(gr::tag::kSampleRate, 0.f) == 2e6f; });
+        expect(restartTag != sinkB._tags.end()) << "signal info with the new rate" << fatal;
+        std::size_t discontinuities = 0UZ;
+        for (std::size_t i = 1UZ; i < sinkB._samples.size(); ++i) {
+            discontinuities += decodeSample(sinkB._samples[i]).rest != (decodeSample(sinkB._samples[i - 1UZ]).rest + 1U) % 4096U ? 1UZ : 0UZ;
+        }
+        expect(eq(discontinuities, 0UZ)) << "the driver's sample sequence continues across the restart";
+    };
+};
+
+const boost::ut::suite<"fake driver: Picoscope block rapid block"> rapidBlockTests = [] {
+    using namespace boost::ut;
+    using TDataSet = gr::DataSet<std::int16_t>;
+
+    "rapid block flags over-range only on the capture and channel the driver reports"_test = [] {
+        constexpr std::size_t kChannelA = 0UZ;
+        constexpr std::size_t kCaptures = 3UZ;                                                                                                                                   // per arm; the block may arm more than once before it publishes
+        fakeDevice().reset({.captureOverRange = [](std::uint64_t capture) { return capture % kCaptures == 1U ? static_cast<std::int16_t>(1 << kChannelB) : std::int16_t{0}; }}); // the second capture of every arm
+        BlockHarness<TDataSet> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{3}},                 //
+            {"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 3UZ) && harness.awaitSamples(1UZ, 3UZ)) << "no captures" << fatal;
+        harness.stop();
+
+        for (const auto& [position, channel] : std::array{std::pair{0UZ, kChannelA}, std::pair{1UZ, kChannelB}}) {
+            const auto& dataSets = harness.sinks[position]->_samples;
+            for (std::size_t capture = 0UZ; capture < kCaptures; ++capture) {
+                const bool flagged  = !dataSets[capture].meta_information.empty() && isOverRange(dataSets[capture].meta_information[0]);
+                const bool expected = capture % kCaptures == 1UZ && channel == kChannelB;
+                expect(eq(flagged, expected)) << std::format("capture {} channel {}", capture, channel);
+            }
+        }
+    };
+
+    "rapid block digital DataSets carry a time axis of pre- plus post-trigger samples"_test = [] {
+        fakeDevice().reset();
+        BlockHarness<TDataSet, Fake3000a> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, //
+            {"digital_port_enable", true}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return harness.digitalSink->_nSamplesProduced >= 1U; })) << "no digital DataSet" << fatal;
+        harness.stop();
+
+        const auto& dataSet = harness.digitalSink->_samples[0];
+        expect(eq(dataSet.axis_values.size(), 1UZ) >> fatal);
+        expect(eq(dataSet.axis_values[0].size(), 100UZ) >> fatal);
+        expect(eq(dataSet.axis_values[0].front(), std::uint16_t{0}) && eq(dataSet.axis_values[0][10], std::uint16_t{10})) << "sample index from the capture's start (unsigned axis)";
+    };
+
+    "rapid block armed by a timing tag publishes captures"_test = [] {
+        fakeDevice().reset();
+        BlockHarness<TDataSet> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", false}, //
+                                           {"trigger_arm", "CMD_BP_START/FAIR.SELECTOR.C=1:S=1:P=1"}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}},
+            {gr::testing::OwningTag{.index = 10UZ, .map = {{gr::tag::kTriggerName, std::string{"CMD_BP_START"}}, {gr::tag::kContext, std::string{"FAIR.SELECTOR.C=1:S=1:P=1"}}}}}, 0U);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture after the arm tag";
+        harness.stop();
+    };
+
+    "rapid block armed by the last tag of a finite timing source captures"_test = [] {
+        fakeDevice().reset();
+        BlockHarness<TDataSet> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", false}, //
+                                           {"trigger_arm", "CMD_BP_START/FAIR.SELECTOR.C=1:S=1:P=1"}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}},
+            {gr::testing::OwningTag{.index = 10UZ, .map = {{gr::tag::kTriggerName, std::string{"CMD_BP_START"}}, {gr::tag::kContext, std::string{"FAIR.SELECTOR.C=1:S=1:P=1"}}}}}, 20U); // ends after 20 samples
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << std::format("{}: no capture after the arm tag", c.name);
+        harness.stop();
+    };
+
+    const auto timingTag           = [](std::string_view name) { return gr::property_map{{gr::tag::kTriggerName, std::string{name}}, {gr::tag::kContext, std::string{"FAIR.SELECTOR.C=1:S=1:P=1"}}}; };
+    const auto armedByTimingBursts = [](std::vector<std::vector<gr::property_map>> bursts, std::shared_ptr<TimingBursts::Control>& control) {
+        return BlockHarness<TDataSet>({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", false}, //
+                                          {"trigger_arm", "CMD_BP_START"}, {"trigger_disarm", "CMD_BP_STOP"}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}},
+            {}, 0U, [&](gr::Graph& graph, BlockHarness<TDataSet>::TBlock& block) {
+                auto& source            = graph.emplaceBlock<TimingBursts>();
+                source._control->bursts = std::move(bursts);
+                control                 = source._control;
+                expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+            });
+    };
+
+    "rapid block disarmed and armed again within one batch of timing tags keeps capturing"_test = [&] {
+        fakeDevice().reset();
+        std::shared_ptr<TimingBursts::Control> bursts;
+        BlockHarness<TDataSet>                 harness = armedByTimingBursts({{timingTag("CMD_BP_START")}, {timingTag("CMD_BP_STOP"), timingTag("CMD_BP_START")}}, bursts);
+        harness.run();
+        bursts->release();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture after the arm tag" << fatal;
+        bursts->release(); // disarm, then arm again: one batch
+        expect(awaitCondition(std::chrono::seconds(5), [] { return fakeDevice().callCount("driverStop") >= 1UZ; })) << "the disarm did not end the acquisition" << fatal;
+        const std::size_t afterDisarm = harness.sinks[0]->_nSamplesProduced;
+        expect(harness.awaitSamples(0UZ, afterDisarm + 3UZ)) << std::format("armed again: captures continue (got {} after the disarm)", harness.sinks[0]->_nSamplesProduced - afterDisarm);
+        harness.stop();
+    };
+
+    "rapid block given an arm window that closed within one batch of timing tags never arms the device for it"_test = [&] {
+        fakeDevice().reset();
+        std::shared_ptr<TimingBursts::Control> bursts;
+        BlockHarness<TDataSet>                 harness = armedByTimingBursts({{timingTag("CMD_BP_START"), timingTag("CMD_BP_STOP")}, {timingTag("CMD_BP_START")}}, bursts);
+        harness.run();
+        bursts->release(); // arm, then disarm: one batch, the window passed before the block read it
+        expect(!awaitCondition(std::chrono::milliseconds(300), [&] { return harness.sinks[0]->_nSamplesProduced > 0U; })) << "captured for a window that had closed";
+        expect(eq(fakeDevice().callCount("runBlock"), 0UZ)) << "the device was armed";
+        bursts->release(); // the next arm window
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture after the next arm tag";
+        harness.stop();
+    };
+
+    "a rapid block started before the graph runs (opening the unit early) opens it once and captures"_test = [] {
+        fakeDevice().reset();
+        BlockHarness<TDataSet> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", true}, //
+            {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.picoscope->start(); // as `qa_Picoscope` does, so that the device's open time passes before the measurement
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 2UZ)) << "no captures";
+        harness.stop();
+        expect(eq(fakeDevice().callCount("openUnitAsync") + fakeDevice().callCount("openUnit"), 1UZ)) << "the unit is opened once";
+    };
+
+    "rapid block with trigger_once ends the stream after its capture: runAndWait returns with the capture delivered"_test = [] {
+        fakeDevice().reset();
+        gr::Graph graph;
+        auto&     picoscope = graph.emplaceBlock<Picoscope<TDataSet, Fake4000a>>({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", true}, {"trigger_once", true}, //
+                {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto&     sink      = graph.emplaceBlock<BulkTagSink<TDataSet>>({{"log_samples", true}, {"log_tags", false}});
+        expect(graph.connect<"out#0", "in">(picoscope, sink).has_value()) << fatal;
+        gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::singleThreaded> scheduler; // as `qa_Picoscope`: the graph runs on the calling thread until every block is done
+        std::ignore                    = scheduler.exchange(std::move(graph));
+        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light;
+        std::atomic<bool> returned     = false;
+        {
+            std::jthread runner([&] {
+                std::ignore = scheduler.runAndWait();
+                returned    = true;
+            });
+            const bool   ended = awaitCondition(std::chrono::seconds(10), [&] { return returned.load(); });
+            if (!ended) {
+                std::ignore = scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP); // let the runner return
+            }
+            expect(ended) << "runAndWait did not return: downstream never received end-of-stream";
+        }
+        expect(eq(sink._nSamplesProduced, 1UZ)) << "the capture reaches the sink before the graph ends";
+    };
+};
+
+const boost::ut::suite<"fake driver: Picoscope block sample rate"> sampleRateTests = [] {
+    using namespace boost::ut;
+
+    "streaming tags the rate the driver samples at, not the requested one"_test = [] {
+        // as measured on a 4824A against its own AWG: it streams at the longest interval of its 12.5 ns grid not above the requested one
+        // (83 kHz: 963 · 12.5 ns = 12037.5 ns, 83073.7 Hz) and returns that interval truncated to the requested unit (in ns: 12037, 83077.2 Hz)
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .streamingInterval = [](std::uint32_t requested, double secondsPerUnit) {
+                                const double gridIntervals = std::floor(static_cast<double>(requested) * secondsPerUnit / 12.5e-9);
+                                return static_cast<std::uint32_t>(std::floor(gridIntervals * 12.5e-9 / secondsPerUnit + 1e-6));
+                            }});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 83000.f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+
+        // GR4 itself forwards the `sample_rate` setting (the requested rate) as a tag at index 0; the block's signal info follows it there, so merged in order the actual rate wins
+        const auto& tags = harness.sinks[0]->_tags;
+        const auto  info = std::ranges::find_last_if(tags, [](const auto& tag) { return tag.index == 0UZ && tag.map.contains(gr::tag::kSampleRate); });
+        expect(info.begin() != tags.end()) << "signal info" << fatal;
+        expect(approx(info.begin()->map.template value_or<float>(gr::tag::kSampleRate, 0.f), 80e6f / 963.f, 0.01f)) << "83073.73 Hz";
+    };
+
+    "rapid block DataSets carry the nearest achievable rate and its time axis"_test = [] {
+        constexpr double kActual = 80e6 / 65.0; // 4000A: 1234567 Hz requested, nearest timebase n = 64 → 80 MHz / 65
+        fakeDevice().reset();
+        BlockHarness<gr::DataSet<float>> harness({{"sample_rate", 1234567.f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, //
+            {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture" << fatal;
+        harness.stop();
+
+        const auto& dataSet = harness.sinks[0]->_samples[0];
+        expect(eq(fakeDevice().state.timebase, 64U)) << "timebase handed to the driver";
+        expect(!dataSet.meta_information.empty() && approx(dataSet.meta_information[0].template value_or<float>(gr::tag::kSampleRate, 0.f), static_cast<float>(kActual), 0.5f)) << "meta sample_rate";
+        expect(eq(dataSet.axis_values.size(), 1UZ) && eq(dataSet.axis_values[0].size(), 100UZ)) << fatal;
+        expect(approx(dataSet.axis_values[0][11] - dataSet.axis_values[0][10], static_cast<float>(1.0 / kActual), 1e-12f)) << "time step 812.5 ns";
+        expect(approx(dataSet.axis_values[0][0], static_cast<float>(-10.0 / kActual), 1e-10f)) << "pre-trigger start";
+    };
+};
+
+/// the sample the conversion `y = s · (c · R / M − a) + o` gives for count `c` (decision: input-referred physical value)
+[[nodiscard]] constexpr float expectedPhysical(std::int16_t c, float range, float maxCount, float analogOffset, float scale, float offset) { return scale * (static_cast<float>(c) * range / maxCount - analogOffset) + offset; }
+
+const boost::ut::suite<"fake driver: Picoscope block channel mapping and conversion"> conversionTests = [] {
+    using namespace boost::ut;
+    constexpr std::int16_t kMaxCount = 32512; // a device whose maximum count is not 32767 (6000, 5000A at 8 bit)
+    // out#0 = D: ±2 V, analog offset 0.5 V, scale 2, offset 1; out#1 = B: ±5 V, no offsets
+    const gr::property_map kSettings{{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"D", "B"}}, {"channel_ranges", std::vector<float>{2.f, 5.f}}, //
+        {"channel_analog_offsets", std::vector<float>{0.5f, 0.f}}, {"signal_scales", std::vector<float>{2.f, 1.f}}, {"signal_offsets", std::vector<float>{1.f, 0.f}}};
+    struct Channel {
+        std::size_t output;
+        std::size_t hardware;
+        float       range;
+        float       analogOffset;
+        float       scale;
+        float       offset;
+    };
+    const std::array kChannels{Channel{0UZ, kChannelD, 2.f, 0.5f, 2.f, 1.f}, Channel{1UZ, kChannelB, 5.f, 0.f, 1.f, 0.f}};
+
+    "streaming out#k carries channel_ids[k] in physical units for unsorted channel ids"_test = [&] {
+        fakeDevice().reset({.maxValue = kMaxCount, .streamingChunks = {1000UZ}});
+        BlockHarness<float> harness(kSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 3000UZ) && harness.awaitSamples(1UZ, 3000UZ)) << "no samples" << fatal;
+        harness.stop();
+
+        for (const Channel& c : kChannels) {
+            const auto& samples    = harness.sinks[c.output]->_samples;
+            std::size_t mismatches = 0UZ;
+            for (std::size_t i = 0UZ; i < samples.size(); ++i) {
+                const std::int16_t count = encodeSample(c.hardware, 0U, i);
+                mismatches += std::abs(samples[i] - expectedPhysical(count, c.range, kMaxCount, c.analogOffset, c.scale, c.offset)) > 1e-4f * c.scale * c.range ? 1UZ : 0UZ;
+            }
+            expect(eq(mismatches, 0UZ)) << std::format("out#{} (hardware channel {})", c.output, c.hardware);
+        }
+    };
+
+    "streaming flags over-range on the output of the hardware channel the driver reports, on the first sample of its callback"_test = [&] {
+        std::vector<std::uint64_t> callbackStarts; // device counter of each callback's first sample: written in the driver call, read after the stop
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .streamingOverRange = [&callbackStarts](std::uint64_t firstSample, std::size_t) {
+                                callbackStarts.push_back(firstSample);
+                                return static_cast<std::int16_t>(1 << kChannelD);
+                            }});
+        BlockHarness<std::int16_t> harness(kSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 2000UZ) && harness.awaitSamples(1UZ, 2000UZ)) << "no samples" << fatal;
+        harness.stop();
+
+        const auto overRangeTags = [&](std::size_t output) { return std::ranges::count_if(harness.sinks[output]->_tags, [](const auto& tag) { return isOverRange(tag.map); }); };
+        expect(gt(overRangeTags(0UZ), 0)) << "out#0 = D";
+        expect(eq(overRangeTags(1UZ), 0)) << "out#1 = B";
+        const std::vector<std::uint64_t> counters           = deviceSampleCounters(harness.sinks[0]->_samples, harness.sinks[0]->_tags);
+        const auto                       offCallbackStart   = std::ranges::count_if(harness.sinks[0]->_tags, [&](const auto& tag) { return isOverRange(tag.map) && (tag.index >= counters.size() || !std::ranges::contains(callbackStarts, counters[tag.index])); });
+        const auto                       publishedCallbacks = std::ranges::count_if(callbackStarts, [&](std::uint64_t start) { return std::ranges::contains(counters, start); });
+        expect(eq(offCallbackStart, 0)) << "each flag on the first sample of a callback";
+        expect(eq(overRangeTags(0UZ), publishedCallbacks)) << "one flag per callback whose samples were published";
+    };
+
+    "one channel_ranges entry applies to every channel"_test = [] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<float> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{2.f}}});
+        harness.run();
+        expect(harness.awaitSamples(1UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+
+        const auto& samples = harness.sinks[1]->_samples;
+        expect(!samples.empty() >> fatal);
+        expect(approx(samples[0], expectedPhysical(encodeSample(kChannelB, 0U, 0U), 2.f, 32767.f, 0.f, 1.f, 0.f), 1e-5f)) << "channel B on the ±2 V range";
+    };
+
+    "rapid block out#k carries channel_ids[k] in physical units for unsorted channel ids"_test = [&] {
+        fakeDevice().reset({.maxValue = kMaxCount});
+        gr::property_map settings = kSettings;
+        settings.insert_or_assign("pre_samples", gr::Size_t{10});
+        settings.insert_or_assign("post_samples", gr::Size_t{90});
+        BlockHarness<gr::DataSet<float>> harness(settings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ) && harness.awaitSamples(1UZ, 1UZ)) << "no capture" << fatal;
+        harness.stop();
+
+        for (const Channel& c : kChannels) {
+            const auto& values = harness.sinks[c.output]->_samples[0].signal_values;
+            expect(eq(values.size(), 100UZ) >> fatal);
+            std::size_t mismatches = 0UZ;
+            for (std::size_t i = 0UZ; i < values.size(); ++i) {
+                const DecodedSample first = decodeSample(static_cast<std::int16_t>(std::lround(((values[0] - c.offset) / c.scale + c.analogOffset) * kMaxCount / c.range))); // the capture this DataSet holds
+                const std::int16_t  count = encodeSample(c.hardware, first.capture(), i);
+                mismatches += std::abs(values[i] - expectedPhysical(count, c.range, kMaxCount, c.analogOffset, c.scale, c.offset)) > 1e-4f * c.scale * c.range ? 1UZ : 0UZ;
+            }
+            expect(eq(mismatches, 0UZ)) << std::format("out#{} (hardware channel {})", c.output, c.hardware);
+        }
+    };
+
+    "int16 output carries raw counts and says so in its signal info"_test = [&] {
+        fakeDevice().reset({.maxValue = kMaxCount, .streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness(kSettings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+
+        const auto& sink = *harness.sinks[0];
+        expect(eq(decodeSample(sink._samples[0]).channel, kChannelD)) << "raw count of channel D";
+        const auto info = std::ranges::find_last_if(sink._tags, [](const auto& tag) { return tag.map.contains(gr::tag::kSignalMin); });
+        expect(info.begin() != sink._tags.end()) << fatal;
+        expect(eq(info.begin()->map.template value_or<float>(gr::tag::kSignalMin, 0.f), -static_cast<float>(kMaxCount)) && eq(info.begin()->map.template value_or<float>(gr::tag::kSignalMax, 0.f), static_cast<float>(kMaxCount)));
+        expect(eq(info.begin()->map.template value_or<std::string>(gr::tag::kSignalUnit, std::string{}), std::string{"counts"}));
+    };
+};
+
+const boost::ut::suite<"fake driver: Picoscope block trigger threshold"> thresholdTests = [] {
+    using namespace boost::ut;
+    constexpr std::int16_t kMaxCount = 32512;
+    // channel B: ±2 V, analog offset 0.5 V, output = scale · (V_in) + 1; the threshold is given in output units
+    const auto settings = [](float scale, float threshold) {
+        return gr::property_map{{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B"}}, {"channel_ranges", std::vector<float>{2.f}}, {"channel_analog_offsets", std::vector<float>{0.5f}}, //
+            {"signal_scales", std::vector<float>{scale}}, {"signal_offsets", std::vector<float>{1.f}}, {"trigger_source", std::string{"B"}}, {"trigger_threshold", threshold}, {"trigger_direction", std::string{"Rising"}}};
+    };
+    const auto rapidBlock = [&](float scale, float threshold) { // the mode that hands the trigger to the device
+        gr::property_map map = settings(scale, threshold);
+        map.insert_or_assign("pre_samples", gr::Size_t{10});
+        map.insert_or_assign("post_samples", gr::Size_t{90});
+        map.insert_or_assign("n_captures", gr::Size_t{1});
+        return map;
+    };
+    const auto runFor = [](auto& harness) {
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture" << fatal;
+        harness.stop();
+    };
+
+    "the hardware threshold is the trigger channel's output value converted to counts at the ADC"_test = [&] {
+        fakeDevice().reset({.maxValue = kMaxCount, .streamingChunks = {1000UZ}});
+        BlockHarness<gr::DataSet<float>> harness(rapidBlock(2.f, 2.f)); // (2 − 1) / 2 + 0.5 = 1 V at the ADC = M / 2
+        runFor(harness);
+        const auto& trigger = fakeDevice().state.trigger;
+        expect(trigger.has_value() && trigger->enabled) << fatal;
+        expect(eq(trigger->threshold, std::int16_t{16256}) && trigger->direction == static_cast<int>(PS4000A_RISING));
+    };
+
+    "a negative signal scale inverts the hardware trigger direction"_test = [&] {
+        fakeDevice().reset({.maxValue = kMaxCount, .streamingChunks = {1000UZ}});
+        BlockHarness<gr::DataSet<float>> harness(rapidBlock(-2.f, 2.f)); // (2 − 1) / −2 + 0.5 = 0 V at the ADC
+        runFor(harness);
+        const auto& trigger = fakeDevice().state.trigger;
+        expect(trigger.has_value() && trigger->enabled) << fatal;
+        expect(eq(trigger->threshold, std::int16_t{0}) && trigger->direction == static_cast<int>(PS4000A_FALLING));
+    };
+
+    "a threshold outside the trigger channel's range is not handed to the device"_test = [&] {
+        fakeDevice().reset({.maxValue = kMaxCount, .streamingChunks = {1000UZ}});
+        BlockHarness<gr::DataSet<float>> harness(rapidBlock(2.f, 10.f)); // (10 − 1) / 2 + 0.5 = 5 V at the ADC, beyond ±2 V
+        runFor(harness);
+        const auto& trigger = fakeDevice().state.trigger;
+        expect(!trigger.has_value() || !trigger->enabled) << "no analog trigger configured";
+    };
+
+    "streaming finds each edge once, with the trigger's hysteresis carried across polls"_test = [] {
+        // channel A, ±5 V, rising at 1 V with a 0.05 V hysteresis band; every 20 000 samples: 0 V, 2 V from 2500, 0.97 V (inside the band) from 10 000,
+        // 2 V from 18 500. The trigger state stays high through the band: one edge per period, at 2500 (none at 18 500)
+        constexpr std::size_t kPeriod = 20'000UZ;
+        const auto            volts   = [](double v) { return static_cast<std::int16_t>(std::lround(v / 5.0 * 32767.0)); };
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .signal = [volts](std::size_t channel, std::uint64_t, std::uint64_t index) {
+                                const std::uint64_t phase = index % kPeriod;
+                                return channel != 0UZ || phase < 2500U ? std::int16_t{0} : phase < 10'000U ? volts(2.0) : phase < 18'500U ? volts(0.97) : volts(2.0);
+                            }});
+        BlockHarness<float> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+            {"trigger_source", std::string{"A"}}, {"trigger_threshold", 1.f}, {"trigger_direction", std::string{"Rising"}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 10UZ * kPeriod)) << "no samples" << fatal;
+        harness.stop();
+        std::vector<std::size_t> edges;
+        for (const auto& tag : harness.sinks[0]->_tags) {
+            if (tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT") {
+                edges.push_back(tag.index);
+            }
+        }
+        const std::vector<std::size_t> expected = std::views::iota(0UZ, harness.sinks[0]->_nSamplesProduced / kPeriod + 1UZ) | std::views::transform([](std::size_t k) { return k * kPeriod + 2500UZ; }) //
+                                                  | std::views::filter([&](std::size_t index) { return index < harness.sinks[0]->_nSamplesProduced; }) | std::ranges::to<std::vector>();
+        expect(edges == expected) << std::format("edges at {}, expected at {}", edges, expected);
+    };
+
+    "an edge the matcher timeout boundary lands on is still tagged"_test = [] {
+        // 1 kS/s, one sample per poll (a 1 kS/s device polled every ms), `matcher_timeout` 10 ms: the boundary of the published samples passes every
+        // sample, so each edge without a timing event lands on it once; A: 0 V, 2 V from 10 in every 20 samples: one rising edge per period, at 10
+        constexpr std::size_t kPeriod = 20UZ;
+        fakeDevice().reset({.streamingChunks = {1UZ}, .signal = [](std::size_t channel, std::uint64_t, std::uint64_t index) { return channel == 0UZ && index % kPeriod >= 10U ? std::int16_t{13'107} : std::int16_t{0}; }});
+        BlockHarness<float> harness({{"sample_rate", 1e3f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+            {"trigger_source", std::string{"A"}}, {"trigger_threshold", 1.f}, {"trigger_direction", std::string{"Rising"}}, {"matcher_timeout", gr::Size_t{10'000'000}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 10UZ * kPeriod)) << "no samples" << fatal;
+        harness.stop();
+        const auto&              sink = *harness.sinks[0];
+        std::vector<std::size_t> edges;
+        for (const auto& tag : sink._tags) {
+            if (tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT") {
+                edges.push_back(tag.index);
+            }
+        }
+        const std::vector<std::size_t> expected = std::views::iota(0UZ, sink._nSamplesProduced / kPeriod + 1UZ) | std::views::transform([](std::size_t k) { return k * kPeriod + 10UZ; }) //
+                                                  | std::views::filter([&](std::size_t index) { return index < sink._nSamplesProduced; }) | std::ranges::to<std::vector>();
+        expect(edges == expected) << std::format("edges at {}, expected at {}", edges, expected);
+    };
+
+    "an edge matched to its event is not matched again: each event on its own edge"_test = [] {
+        // real-time device at 100 kS/s, a pulse on A every 2000 samples (20 ms) from 5000 on; an event per pulse, its tag 2 ms late; `matcher_timeout`
+        // 200 ms: each tag arrives while its edge is recent, so the matcher publishes up to the matched edge and leaves it on the first held sample
+        constexpr std::size_t kFirst = 5000UZ, kPeriod = 2000UZ, kEvents = 20UZ;
+        fakeDevice().reset({.signal = [](std::size_t channel, std::uint64_t, std::uint64_t index) { return channel == 0UZ && index >= kFirst && (index - kFirst) % kPeriod < 50U ? std::int16_t{20'000} : std::int16_t{0}; }, //
+            .deviceFifoSamples      = 1'000'000U});
+        BlockHarness<float> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, {"trigger_source", std::string{"A"}}, //
+                                        {"trigger_threshold", 1.5f}, {"trigger_direction", std::string{"Rising"}}, {"matcher_timeout", gr::Size_t{200'000'000}}},
+            {}, 0U, [](gr::Graph& graph, BlockHarness<float>::TBlock& block) {
+                auto& source    = graph.emplaceBlock<LatentTimingSource>();
+                source._nEvents = kEvents;
+                expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+            });
+        harness.run();
+        expect(harness.awaitSamples(0UZ, kFirst + kEvents * kPeriod + 5000UZ)) << "no samples" << fatal;
+        harness.stop();
+        std::vector<std::string> misplaced;
+        std::size_t              onTheirEdge = 0UZ;
+        for (const auto& tag : harness.sinks[0]->_tags) {
+            const auto name = tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{});
+            if (name.starts_with("EVT_") && tag.index == kFirst + kPeriod * std::stoul(name.substr(4))) {
+                ++onTheirEdge;
+            } else if (name.starts_with("EVT_") || (name == "UNKNOWN_EVENT" && tag.index < kFirst + kPeriod * kEvents)) { // an edge without an event comes after the last
+                misplaced.push_back(std::format("{} at {}", name, tag.index));
+            }
+        }
+        expect(eq(onTheirEdge, kEvents) && misplaced.empty()) << std::format("{} of {} events on their edge; misplaced: {}", onTheirEdge, kEvents, misplaced);
+    };
+
+    "streaming finds the trigger edges itself and leaves the driver trigger disarmed"_test = [] {
+        // an armed driver trigger costs a PicoSDK thread spinning at 100 % (4824A, SDK 2.2.265), and streaming ignores its result
+        fakeDevice().reset({.streamingChunks = {1000UZ}, .signal = [](std::size_t channel, std::uint64_t, std::uint64_t index) { return channel == 0UZ && index % 10'000U >= 5000U ? std::int16_t{20'000} : std::int16_t{0}; }});
+        BlockHarness<float> analog({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+            {"trigger_source", std::string{"A"}}, {"trigger_threshold", 1.f}, {"trigger_direction", std::string{"Rising"}}});
+        analog.run();
+        expect(analog.awaitSamples(0UZ, 100'000UZ)) << "no samples" << fatal;
+        analog.stop();
+        expect(ge(fakeDevice().callCount("runStreaming"), 1UZ)) << fatal;
+        expect(eq(fakeDevice().state.streamsWithTrigger, 0UZ)) << "analog trigger armed while streaming";
+        expect(std::ranges::any_of(analog.sinks[0]->_tags, [](const auto& tag) { return tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT"; })) << "the edges are still found";
+
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t, Fake3000a> digital({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+            {"trigger_source", std::string{"DI3"}}, {"trigger_threshold", 1.2f}});
+        digital.run();
+        expect(digital.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        digital.stop();
+        expect(ge(fakeDevice().callCount("runStreaming"), 1UZ)) << fatal;
+        expect(eq(fakeDevice().state.streamsWithTrigger, 0UZ)) << "digital trigger armed while streaming";
+    };
+
+    "the digital trigger threshold is a logic level of ±32767 for ±5 V"_test = [] {
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t, Fake3000a> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+            {"trigger_source", std::string{"DI3"}}, {"trigger_threshold", 1.2f}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+        expect(fakeDevice().state.digitalPortsEnabled) << fatal;
+        expect(eq(fakeDevice().state.digitalThreshold, std::int16_t{7864})) << "round(1.2 / 5 · 32767)";
+    };
+};
+
+const boost::ut::suite<"fake driver: Picoscope block overload"> overloadTests = [] {
+    using namespace boost::ut;
+
+    "a streaming block wakes a scheduler parked for lack of progress for each chunk it publishes"_test = []<typename TPolicy> {
+        // the reader thread publishes off the scheduler's threads: only its progress notification wakes a blocking scheduler that parked
+        fakeDevice().reset({.streamingChunks = {1000UZ}});
+        gr::Graph graph;
+        auto&     picoscope = graph.emplaceBlock<Picoscope<std::int16_t, Fake4000a>>({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto&     sink      = graph.emplaceBlock<BulkTagSink<std::int16_t>>({{"log_samples", false}, {"log_tags", false}});
+        expect(graph.connect<"out#0", "in">(picoscope, sink, gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+
+        gr::scheduler::Simple<TPolicy::value> scheduler;
+        std::ignore                    = scheduler.exchange(std::move(graph));
+        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light;
+        scheduler.watchdog_timeout     = 60'000U; // within the test, only the block's notification wakes the parked scheduler
+        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
+        {
+            std::jthread runner([&scheduler] { std::ignore = scheduler.changeStateTo(gr::lifecycle::State::RUNNING); }); // a single-threaded scheduler runs the graph on this thread until stopped
+            expect(awaitCondition(std::chrono::seconds(5), [&] { return sink._nSamplesProduced >= 200'000UZ; })) << std::format("{} samples received", static_cast<std::size_t>(sink._nSamplesProduced));
+            expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
+        }
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << fatal;
+    } | std::tuple<std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::singleThreadedBlocking>, std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::multiThreadedBlocking>>{};
+
+    "a streaming block polls the driver once per millisecond, not in a busy loop"_test = [] {
+        fakeDevice().reset({.deviceFifoSamples = 1'000'000U}); // a real-time device at 100 kHz: a few new samples every 10 µs
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        const std::size_t pollsBefore = fakeDevice().callCount("getStreamingLatestValues");
+        const auto        start       = std::chrono::steady_clock::now();
+        expect(harness.awaitSamples(0UZ, harness.sinks[0]->_nSamplesProduced + 20'000UZ)) << "the acquisition stopped" << fatal; // 0.2 s
+        const double seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const double pollsPerSecond = static_cast<double>(fakeDevice().callCount("getStreamingLatestValues") - pollsBefore) / seconds;
+        harness.stop();
+        expect(le(pollsPerSecond, 1100.)) << std::format("{:.0f} polls/s: the reader polls without pause", pollsPerSecond);
+    };
+
+    "a consumer that falls behind never receives corrupted samples: device overruns become counted, tagged drops"_test = []<typename TPolicy> {
+        // a real-time device at 1 MS/s with a 0.2 s FIFO; the consumer stops for 1 s, far longer than the FIFO and the 65 ms output buffer hold
+        fakeDevice().reset({.deviceFifoSamples = 200'000U});
+        gr::Graph graph;
+        auto&     picoscope = graph.emplaceBlock<Picoscope<std::int16_t, Fake4000a>>({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto&     consumer  = graph.emplaceBlock<StallingSink<std::int16_t>>({{"stall_after", gr::Size_t{100'000}}, {"stall_ms", gr::Size_t{1000}}});
+        expect(graph.connect(picoscope, gr::PortDefinition("out#0"), consumer, gr::PortDefinition("in"), gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+        for (std::size_t i = 1UZ; i < Fake4000a::kNAnalogChannels; ++i) {
+            auto& sink = graph.emplaceBlock<BulkTagSink<std::int16_t>>({{"log_samples", false}, {"log_tags", false}});
+            expect(graph.connect(picoscope, gr::PortDefinition(std::format("out#{}", i)), sink, gr::PortDefinition("in"), gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+        }
+        auto& digitalSink = graph.emplaceBlock<BulkTagSink<std::uint16_t>>({{"log_samples", false}, {"log_tags", false}});
+        expect(graph.connect<"digitalOut", "in">(picoscope, digitalSink, gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+
+        gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multiThreaded> scheduler; // the block polls on its own I/O task: the stalled consumer does not stop the polling
+        std::ignore                    = scheduler.exchange(std::move(graph));
+        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
+        {
+            std::jthread runner([&scheduler] { std::ignore = scheduler.changeStateTo(gr::lifecycle::State::RUNNING); }); // a single-threaded scheduler runs the graph on this thread until stopped
+            expect(awaitCondition(std::chrono::seconds(10), [&] { return consumer._stalled && consumer._samples.size() >= 1'500'000UZ; })) << "the consumer never caught up";
+            expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
+        }
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << fatal;
+
+        const auto& samples = consumer._samples;
+        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << std::format("corrupted samples among {}", received());
+        expect(eq(unexplainedGaps(samples, consumer._tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
+        expect(std::ranges::any_of(consumer._tags, [](const auto& tag) { return tag.map.contains(gr::tag::kNDroppedSamples); })) << "the stall dropped nothing: no overload";
+    } | std::tuple<std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::multiThreaded>, std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::singleThreaded>>{};
 };
 
 } // namespace fair::picoscope::test

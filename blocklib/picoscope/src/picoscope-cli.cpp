@@ -49,25 +49,22 @@ struct ChannelData {
     std::size_t                                    updates    = 0UZ;
     bool                                           overrange  = false;
     std::size_t                                    i          = 0;
-    ChannelName                                    id;
+    ChannelName                                    id{};
     ChannelConfig                                  channelConfig{};
-    std::chrono::high_resolution_clock::time_point lastUpdateTimestamp;
+    std::chrono::high_resolution_clock::time_point lastUpdateTimestamp{};
 };
 
 struct PicoscopeState {
-    std::string                                  model;
-    std::string                                  serial;
+    std::string                                  model{};
+    std::string                                  serial{};
     bool                                         reinit = true;
     std::vector<ChannelData>                     data{};
     std::vector<std::uint16_t>                   digitalData{};
     std::unique_ptr<PicoscopeDynamicWrapperBase> scope{};
     float                                        sample_rate      = 1000.f;
     AcquisitionMode                              acquisition_mode = AcquisitionMode::Streaming;
-    std::string                                  trigger_channel;
-    int                                          data_type;
-    std::string                                  active_channels;
+    std::string                                  trigger_channel{};
     AnalogChannelRange                           channel_range = AnalogChannelRange::ps5V;
-    std::string                                  picoscope_model;
     std::size_t                                  pre           = 100;
     std::size_t                                  post          = 900;
     std::size_t                                  nCaptures     = 10;
@@ -121,14 +118,17 @@ int main() {
             for (const ChannelData& config : picoscope.data) { // update channel configuration
                 picoscope.scope->configureChannel(config.i, config.channelConfig);
             }
-            int16_t maxValue = std::numeric_limits<int16_t>::max();
+            const auto appendVolts = [maxValue = static_cast<double>(picoscope.scope->maxValue())](ChannelData& channel, std::span<const int16_t> counts) {
+                const double voltsPerCount = static_cast<double>(toAnalogChannelRangeValue(channel.channelConfig.range)) / maxValue;
+                std::ranges::copy(counts | std::views::transform([voltsPerCount](int16_t x) { return static_cast<double>(x) * voltsPerCount; }), std::back_inserter(channel.values));
+            };
             if (picoscope.acquisition_mode == AcquisitionMode::Streaming) {
-                std::ignore = picoscope.scope->poll([&picoscope, &maxValue](std::span<std::span<const int16_t>> values, const int16_t overrange) {
+                std::ignore = picoscope.scope->poll([&picoscope, &appendVolts](std::span<std::span<const int16_t>> values, const int16_t overrange) {
                     std::size_t processed = 0;
                     if (!values.empty()) {
                         const std::chrono::high_resolution_clock::time_point now = std::chrono::high_resolution_clock::now();
                         for (auto [driverData, result] : std::views::zip(values, picoscope.data | std::views::filter([](const ChannelData& x) { return x.channelConfig.enable; }))) {
-                            std::ranges::copy(driverData | std::views::transform([maxValue, &result](auto x) { return static_cast<double>(x) * static_cast<double>(result.channelConfig.range) / static_cast<double>(maxValue); }), std::back_inserter(result.values));
+                            appendVolts(result, driverData);
                             result.lastUpdate = driverData.size();
                             result.updates += driverData.size();
                             result.overrange           = overrange & (1 << result.i);
@@ -142,7 +142,7 @@ int main() {
                 });
             } else {
                 bool first  = true;
-                std::ignore = picoscope.scope->poll([&picoscope, &maxValue, &first](std::span<std::span<const int16_t>> values, const int16_t overrange) {
+                std::ignore = picoscope.scope->poll([&picoscope, &appendVolts, &first](std::span<std::span<const int16_t>> values, const int16_t overrange) {
                     if (!values.empty()) {
                         const std::chrono::high_resolution_clock::time_point now       = std::chrono::high_resolution_clock::now();
                         std::size_t                                          processed = 0;
@@ -153,7 +153,7 @@ int main() {
                                 result.values.reserve(samples);
                                 // todo: obtain acquisition settings and preallocate vector size
                             }
-                            std::ranges::copy(driverData | std::views::transform([maxValue, &result](auto x) { return static_cast<double>(x) * static_cast<double>(result.channelConfig.range) / static_cast<double>(maxValue); }), std::back_inserter(result.values));
+                            appendVolts(result, driverData);
                             result.lastUpdate = driverData.size();
                             result.updates += driverData.size();
                             result.overrange           = overrange & (1 << result.i);
@@ -274,7 +274,7 @@ int main() {
                     }
                     triggerConfigChanged = true;
                 }
-                triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.threshold, "trigger threshold");
+                triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.threshold, "trigger threshold [V at the ADC]");
                 triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.direction, "trigger direction");
                 triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.delay, "trigger delay");
                 if (triggerConfigChanged) {

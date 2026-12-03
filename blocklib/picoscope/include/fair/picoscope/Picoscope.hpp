@@ -4,12 +4,14 @@
 #include <fair/picoscope/PicoscopeAPI.hpp>
 
 #include <gnuradio-4.0/Block.hpp>
-#include <gnuradio-4.0/HistoryBuffer.hpp>
+#include <gnuradio-4.0/Logger.hpp>
 #include <gnuradio-4.0/algorithm/dataset/DataSetUtils.hpp>
+#include <gnuradio-4.0/thread/thread_pool.hpp>
 
 #include <format>
 
 #include <chrono>
+#include <cmath>
 #include <string_view>
 
 namespace fair::picoscope {
@@ -17,7 +19,47 @@ using namespace std::literals;
 
 namespace detail {
 
-[[nodiscard]] static bool isDigitalTrigger(const std::string_view source) { return !source.empty() && source.starts_with("DI"); }
+[[nodiscard]] inline bool isDigitalTrigger(const std::string_view source) { return source.starts_with("DI"); }
+
+/// samples held back before publishing (late timing tags may still land on them); kept by the block, because a GR4 output ring
+/// keeps only what is published: written but unpublished slots do not survive its wrap. Consumed from the front without moving
+/// the rest each time: the hold-back is 40 ms, 800 k samples per channel at 20 MS/s
+template<typename T>
+struct HeldSamples {
+    std::vector<T> data{};
+    std::size_t    begin = 0UZ;
+
+    [[nodiscard]] std::size_t  size() const noexcept { return data.size() - begin; }
+    [[nodiscard]] std::span<T> view() noexcept { return std::span(data).subspan(begin); }
+    template<std::ranges::input_range TRange>
+    void append(TRange&& values) {
+        data.append_range(std::forward<TRange>(values));
+    }
+    void consume(std::size_t n) {
+        begin += n;
+        if (begin > data.size() / 2UZ) { // compact once half is consumed: amortised O(1) per sample
+            data.erase(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(begin));
+            begin = 0UZ;
+        }
+    }
+};
+
+/// a channel's input exceeded its range, as GR4 spells acquisition flags (`trigger_meta_info.acquisition_flags.<flag>`); `rx_overflow` means a buffer overrun
+inline constexpr std::string_view kOverRangeFlag = "over_range";
+
+static void setOverRangeFlag(gr::property_map& meta) {
+    gr::property_map details;
+    if (const auto existing = meta.get_if<gr::property_map>(gr::tag::kTriggerMetaInfo)) {
+        details = *existing;
+    }
+    gr::property_map flags;
+    if (const auto existing = details.get_if<gr::property_map>(gr::tag::kAcquisitionFlags)) {
+        flags = *existing;
+    }
+    flags.insert_or_assign(kOverRangeFlag, true);
+    details.insert_or_assign(gr::tag::kAcquisitionFlags, std::move(flags));
+    meta.insert_or_assign(gr::tag::kTriggerMetaInfo, std::move(details));
+}
 [[nodiscard]] static bool isAnalogTrigger(const std::string_view source) { return !source.empty() && !source.starts_with("DI"); }
 
 [[nodiscard]] static std::expected<uint, gr::Error> parseDigitalTriggerSource(std::string_view triggerSrc) {
@@ -32,8 +74,8 @@ namespace detail {
     if (const auto [_, ec] = std::from_chars(numberPart.data(), numberPart.data() + numberPart.size(), value); ec != std::errc()) {
         return std::unexpected(gr::Error(std::format("Cannot parse digital trigger source (`{}`): Error parsing digital channel number.", triggerSrc)));
     }
-    if (value < 0 || value > 15) {
-        return std::unexpected(gr::Error(std::format("Cannot parse digital trigger source (`{}`): channel number is out of range [0, 15].", triggerSrc)));
+    if (value < 0) {
+        return std::unexpected(gr::Error(std::format("Cannot parse digital trigger source (`{}`): negative channel number.", triggerSrc)));
     }
     return static_cast<uint>(value);
 }
@@ -77,14 +119,6 @@ struct TriggerNameAndCtx {
     return false;
 }
 
-template<typename TEnum>
-[[nodiscard]] constexpr TEnum convertToEnum(std::string_view strEnum) {
-    auto enumType = magic_enum::enum_cast<TEnum>(strEnum, magic_enum::case_insensitive);
-    if (!enumType.has_value()) {
-        throw std::invalid_argument(std::format("Unknown value. Cannot convert string '{}' to enum '{}'", strEnum, gr::meta::type_name<TEnum>()));
-    }
-    return enumType.value();
-}
 } // namespace detail
 
 // optional shortening
@@ -109,35 +143,42 @@ template<PicoscopeOutput T, PicoscopeImplementationLike TPSImpl, typename TTagMa
 struct Picoscope : gr::Block<Picoscope<T, TPSImpl, TTagMatcher>, gr::SupportedTypes<int16_t, float, gr::UncertainValue<float>, gr::DataSet<int16_t>, gr::DataSet<float>, gr::DataSet<gr::UncertainValue<float>>>> {
     using SuperT                                     = gr::Block<Picoscope, gr::SupportedTypes<int16_t, float, gr::UncertainValue<float>, gr::DataSet<int16_t>, gr::DataSet<float>, gr::DataSet<gr::UncertainValue<float>>>>;
     static constexpr AcquisitionMode acquisitionMode = gr::DataSetLike<T> ? AcquisitionMode::RapidBlock : AcquisitionMode::Streaming;
+    static constexpr bool            kRawCounts      = [] {
+        if constexpr (gr::DataSetLike<T>) {
+            return std::is_same_v<typename T::value_type, std::int16_t>;
+        } else {
+            return std::is_same_v<T, std::int16_t>;
+        }
+    }();
 
-    A<std::string, "serial number, empty selects first available device">            serial_number;
-    A<float, "sample rate", gr::Visible>                                             sample_rate  = 10000.f;
-    A<gr::Size_t, "pre-samples">                                                     pre_samples  = 1000;  // RapidBlock mode only
-    A<gr::Size_t, "post-samples">                                                    post_samples = 1000;  // RapidBlock mode only
-    A<gr::Size_t, "no. captures (rapid block mode)">                                 n_captures   = 1;     // RapidBlock mode only
-    A<bool, "trigger once (rapid block mode)">                                       trigger_once = false; // RapidBlock mode only
-    A<bool, "do arm at start?">                                                      auto_arm     = true;
-    A<std::vector<std::string>, "IDs of enabled channels: `A`, `B`, `C` etc.">       channel_ids;
-    A<std::vector<float>, "Voltage range of enabled channels">                       channel_ranges;         // PS channel setting
-    A<std::vector<float>, "Voltage offset of enabled channels">                      channel_analog_offsets; // PS channel setting
-    A<std::vector<std::string>, "Coupling modes of enabled channels">                channel_couplings;
-    A<std::vector<std::string>, "Signal names of enabled channels">                  signal_names;
-    A<std::vector<std::string>, "Signal units of enabled channels">                  signal_units;
-    A<std::vector<std::string>, "Signal quantity of enabled channels">               signal_quantities;
-    A<std::vector<float>, "Signal scales of the enabled channels">                   signal_scales;  // only for floats and UncertainValues
-    A<std::vector<float>, "Analog offsets of the channels">                          signal_offsets; // only for floats and UncertainValues
-    A<std::string, "trigger channel (A, B, C, ... or DI1, DI2, DI3, ... EXTERNAL)">  trigger_source;
-    A<float, "trigger threshold, analog only">                                       trigger_threshold          = 0.f;
-    A<TriggerDirection, "trigger direction">                                         trigger_direction          = TriggerDirection::Rising;
-    A<std::string, "trigger filter: `<trigger_name>[/<ctx>]`">                       trigger_filter             = "";
-    A<std::string, "arm trigger: `<trigger_name>[/<ctx>]`, if empty not used">       trigger_arm                = "";    // RapidBlock mode only
-    A<std::string, "disarm trigger: `<trigger_name>[/<ctx>]`, if empty not used">    trigger_disarm             = "";    // RapidBlock mode only
-    A<bool, "Enable digital inputs">                                                 digital_port_enable        = false; // only used if digital ports are available: 3000a, 5000a series
-    A<bool, "invert digital port output">                                            digital_port_invert_output = false; // only used if digital ports are available: 3000a, 5000a series
-    A<gr::Size_t, "Timeout after which to not match trigger pulses", gr::Unit<"ns">> matcher_timeout            = 10'000'000z;
-    A<bool, "verbose console">                                                       verbose_console            = false;
+    A<std::string, "serial number, empty selects first available device">                serial_number;
+    A<float, "sample rate", gr::Visible>                                                 sample_rate  = 10000.f;
+    A<gr::Size_t, "pre-samples">                                                         pre_samples  = 1000;  // RapidBlock mode only
+    A<gr::Size_t, "post-samples">                                                        post_samples = 1000;  // RapidBlock mode only
+    A<gr::Size_t, "no. captures (rapid block mode)">                                     n_captures   = 1;     // RapidBlock mode only
+    A<bool, "trigger once (rapid block mode)">                                           trigger_once = false; // RapidBlock mode only
+    A<bool, "do arm at start?">                                                          auto_arm     = true;
+    A<std::vector<std::string>, "IDs of enabled channels: `A`, `B`, `C` etc.">           channel_ids;
+    A<std::vector<float>, "Voltage range of enabled channels", gr::Unit<"V">>            channel_ranges;         // PS channel setting
+    A<std::vector<float>, "analog offset the device adds before the ADC", gr::Unit<"V">> channel_analog_offsets; // PS channel setting
+    A<std::vector<std::string>, "Coupling modes of enabled channels">                    channel_couplings;
+    A<std::vector<std::string>, "Signal names of enabled channels">                      signal_names;
+    A<std::vector<std::string>, "Signal units of enabled channels">                      signal_units;
+    A<std::vector<std::string>, "Signal quantity of enabled channels">                   signal_quantities;
+    A<std::vector<float>, "Signal scales of the enabled channels">                       signal_scales;  // only for floats and UncertainValues
+    A<std::vector<float>, "offset of the physical-unit conversion, after signal_scales"> signal_offsets; // only for floats and UncertainValues
+    A<std::string, "trigger channel (A, B, C, ... or DI1, DI2, DI3, ... EXTERNAL)">      trigger_source;
+    A<float, "trigger threshold, analog only">                                           trigger_threshold          = 0.f;
+    A<TriggerDirection, "trigger direction">                                             trigger_direction          = TriggerDirection::Rising;
+    A<std::string, "trigger filter: `<trigger_name>[/<ctx>]`">                           trigger_filter             = "";
+    A<std::string, "arm trigger: `<trigger_name>[/<ctx>]`, if empty not used">           trigger_arm                = "";    // RapidBlock mode only
+    A<std::string, "disarm trigger: `<trigger_name>[/<ctx>]`, if empty not used">        trigger_disarm             = "";    // RapidBlock mode only
+    A<bool, "Enable digital inputs">                                                     digital_port_enable        = false; // only used if digital ports are available: 3000a, 5000a series
+    A<bool, "invert digital port output">                                                digital_port_invert_output = false; // only used if digital ports are available: 3000a, 5000a series
+    A<gr::Size_t, "Timeout after which to not match trigger pulses", gr::Unit<"ns">>     matcher_timeout            = 10'000'000z;
+    A<bool, "verbose console">                                                           verbose_console            = false;
 
-    gr::PortIn<std::uint8_t, gr::Async> timingIn;
+    gr::PortIn<std::uint8_t, gr::Async, gr::Optional> timingIn; // timing tags; may stay unconnected (free-running acquisition)
 
     std::array<gr::PortOut<T>, TPSImpl::kNAnalogChannels> out;
 
@@ -158,25 +199,152 @@ private:
     std::optional<PicoscopeWrapper<TPSImpl>> _picoscope;
 
     std::array<bool, TPSImpl::kNAnalogChannels> _signalInfoTagPublished{false};
-    bool                                        _isArmed = false;                                     // for RapidBlock mode only
-    std::vector<gr::property_map>               _currentTimingTags{};                                 // contains all tag maps for the currently running acquisition
-    std::vector<gr::property_map>               _nextTimingTags{};                                    // contains all tag maps for the next acquisition (this is needed if a disarm+arm sequence interrupts a running acquisition)
-    std::int16_t                                _maxValue = std::numeric_limits<std::int16_t>::max(); // maximum ADC count used for ADC conversion // todo:: update from API call
+    bool                                        _isArmed      = false; // for RapidBlock mode only
+    bool                                        _fetchPending = false; // RapidBlock: a disarmed acquisition the next poll (paused) ends and fetches
+    std::vector<gr::property_map>               _currentTimingTags{};  // contains all tag maps for the currently running acquisition
+    std::vector<gr::property_map>               _nextTimingTags{};     // contains all tag maps for the next acquisition (this is needed if a disarm+arm sequence interrupts a running acquisition)
 
-    std::size_t _unpublishedSamples = 0; // The number of unpublished samples already written to the output buffer but not published. Since streaming ports are single producer, we can publish these on the next iteration.
+    std::size_t _unpublishedSamples        = 0;     // The number of unpublished samples already written to the output buffer but not published. Since streaming ports are single producer, we can publish these on the next iteration.
+    bool        _acquisitionRestartPending = false; // an acquisition setting changed while active: restart before the next poll
+    float       _reportedSampleRate        = 0.f;   // the driver's actual rate last handed to the matcher and the log
+    std::size_t _droppedSamples            = 0UZ;   // dropped since the last sample written (outputs full): tagged on the next one
+
+    using THeldSample = std::conditional_t<acquisitionMode == AcquisitionMode::Streaming, T, std::int16_t>; // streaming holds samples back
+    std::array<detail::HeldSamples<THeldSample>, TPSImpl::kNAnalogChannels> _heldSamples{};                 // `_unpublishedSamples` each, per acquired channel
+    detail::HeldSamples<std::uint16_t>                                      _heldDigital{};                 // and of the digital word, if acquired
+    std::vector<std::size_t>                                                _heldEdges{};                   // trigger edges among the held samples, found once, when their samples arrived
+    std::optional<bool>                                                     _triggerLevel{};                // trigger state after the newest held sample; empty: taken from the next sample
+    std::vector<std::pair<std::size_t, std::int16_t>>                       _heldOverRange{};               // over-range bits of a chunk, at its first held sample
 
     TTagMatcher _tagMatcher{.timeout = std::chrono::nanoseconds(matcher_timeout.value), .sampleRate = sample_rate.value};
+
+    gr::thread_pool::PooledIoTask _ioTask; // the acquisition loop; declared after `_picoscope`, so destruction joins it before the unit goes
 
 public:
     ~Picoscope() { stop(); }
     using SuperT::SuperT; // inherit Block constructor
 
+    gr::work::Result work(std::size_t requestedWork = std::numeric_limits<std::size_t>::max(), [[maybe_unused]] gr::device::DeviceContext& computeBackend = gr::device::hostBackend()) noexcept {
+        if (!gr::lifecycle::isActive(this->state())) {
+            return {requestedWork, 0UZ, gr::work::Status::DONE};
+        }
+        if (this->disconnect_on_done && this->hasNoDownStreamConnectedChildren()) {
+            this->requestStop();
+            return {requestedWork, 0UZ, gr::work::Status::DONE};
+        }
+        if (_ioTask.hasFinished()) { // the acquisition ended (driver failure, `trigger_once`)
+            this->requestStop();
+            return {requestedWork, 0UZ, gr::work::Status::DONE};
+        }
+        return {requestedWork, 1UZ, gr::work::Status::OK};
+    }
+
+    /// owns the unit while running (as GR4's SDR sources do): polls the driver at its own pace, independent of the scheduler, and writes the outputs
+    void acquisitionLoop() {
+        constexpr auto kPollPeriod = std::chrono::milliseconds(1); // a streaming poll fetches up to one overview buffer (≥ 16 ms of data): a backlog is caught up at ≥ 16× real time
+        while (gr::lifecycle::isActive(this->state()) && !_ioTask.stopRequested()) {
+            const auto pollStart = std::chrono::steady_clock::now();
+            this->applyChangedSettings(); // on the thread that owns the unit, before any output span is reserved
+            const gr::work::Status status = acquireOnce();
+            if (status == gr::work::Status::DONE) {
+                break;
+            }
+            if (status == gr::work::Status::OK) {
+                this->notifyProgress(); // stream publishes do not wake the scheduler
+            }
+            std::this_thread::sleep_until(pollStart + kPollPeriod);
+        }
+        this->publishEoS();
+        closeUnit(); // also after a stop requested from this thread, which `stop()` cannot join
+    }
+
+    gr::work::Status acquireOnce() {
+        const auto                                                  reserveAll  = [](auto& port) { return port.template tryReserve<gr::SpanReleasePolicy::ProcessNone>(port.isConnected() ? port.streamWriter().available() : 0UZ); };
+        auto                                                        outputSpans = [&]<std::size_t... k>(std::index_sequence<k...>) { return std::array{reserveAll(out[k])...}; }(std::make_index_sequence<TPSImpl::kNAnalogChannels>{});
+        auto                                                        digitalSpan = reserveAll(digitalOut);
+        auto                                                        timingSpan  = timingIn.template get<gr::SpanReleasePolicy::ProcessNone>(timingIn.isConnected() ? timingIn.streamReader().available() : 0UZ);
+        const std::span<typename decltype(outputSpans)::value_type> outputs(outputSpans);
+        if constexpr (acquisitionMode == AcquisitionMode::Streaming) {
+            return acquireStreaming(timingSpan, outputs, digitalSpan);
+        } else {
+            return acquireRapidBlock(timingSpan, outputs, digitalSpan);
+        }
+    }
+
     template<gr::OutputSpanLike TOutSpan>
     requires(acquisitionMode == AcquisitionMode::Streaming)
-    gr::work::Status processBulk(gr::InputSpanLike auto& timingInSpan, std::span<TOutSpan>& outputs, gr::OutputSpanLike auto& digitalOutSpan) {
-        std::size_t       nSamples        = 0UZ;
-        std::size_t       samplesDropped  = 0UZ;
-        const std::size_t availableBuffer = std::min(std::ranges::min(outputs | std::views::transform(&TOutSpan::size)), digitalOutSpan.size());
+    gr::work::Status acquireStreaming(gr::InputSpanLike auto& timingInSpan, std::span<TOutSpan> outputs, gr::OutputSpanLike auto& digitalOutSpan) {
+        const auto publishNothing = [&] {
+            for (auto& output : outputs) {
+                output.publish(0);
+            }
+            digitalOutSpan.publish(0);
+            timingInSpan.consumeTags(0);
+            std::ignore = timingInSpan.consume(0);
+        };
+        if (!_picoscope) { // closed by `stop()` (e.g. after `requestStop()`) while this call was scheduled
+            publishNothing();
+            return gr::work::Status::DONE;
+        }
+        // outputs that carry data: connected ones of `channel_ids` (and the digital word, if acquired); the others publish nothing
+        const auto  written         = [&](std::size_t k) { return k < channel_ids.value.size() && outputs[k].isConnected; };
+        const bool  digitalAcquired = TPSImpl::kNDigitalChannels > 0 && (digital_port_enable || detail::isDigitalTrigger(trigger_source)); // held, also for triggers
+        const bool  digitalWritten  = digitalAcquired && digitalOutSpan.isConnected;
+        std::size_t nSamples        = 0UZ;
+        std::size_t samplesDropped  = 0UZ;
+        std::size_t availableBuffer = std::numeric_limits<std::size_t>::max(); // held and new samples must fit, so the held ones can always be published
+        for (std::size_t k = 0UZ; k < outputs.size(); ++k) {
+            if (written(k)) {
+                availableBuffer = std::min(availableBuffer, outputs[k].size());
+            }
+        }
+        if (digitalWritten) {
+            availableBuffer = std::min(availableBuffer, digitalOutSpan.size());
+        }
+        const std::size_t nAcquired = std::min(channel_ids.value.size(), outputs.size());
+        const auto        copyHeld  = [&](std::size_t n) { // the oldest `n` held samples into the outputs (connected ones only)
+            for (std::size_t k = 0UZ; k < nAcquired; ++k) {
+                if (written(k)) {
+                    std::ranges::copy(_heldSamples[k].view().first(n), outputs[k].begin());
+                }
+                _heldSamples[k].consume(n);
+            }
+            if (digitalAcquired) {
+                if (digitalWritten) {
+                    std::ranges::copy(_heldDigital.view().first(n), digitalOutSpan.begin());
+                }
+                _heldDigital.consume(n);
+            }
+        };
+        const auto overRangeTag = [] {
+            gr::property_map map;
+            detail::setOverRangeFlag(map);
+            return map;
+        };
+        const auto overRangeTags = [&](std::size_t channelIdx, std::size_t n) { // the held over-range flags of the first `n` samples
+            const auto hardwareBit = static_cast<std::int16_t>(1 << channelIndices(channelIdx).hardware);
+            return _heldOverRange | std::views::filter([n, hardwareBit](const auto& flag) { return flag.first < n && (flag.second & hardwareBit) != 0; }) | std::views::keys;
+        };
+        if (_acquisitionRestartPending) { // publish what the previous acquisition delivered, then restart with the new settings
+            const std::size_t nFlush = std::min(_unpublishedSamples, availableBuffer);
+            copyHeld(nFlush);
+            for (std::size_t k = 0UZ; k < outputs.size(); ++k) {
+                if (written(k)) {
+                    for (const std::size_t index : overRangeTags(k, nFlush)) {
+                        outputs[k].publishTag(overRangeTag(), index);
+                    }
+                }
+                outputs[k].publish(written(k) ? nFlush : 0UZ);
+            }
+            digitalOutSpan.publish(digitalWritten ? nFlush : 0UZ);
+            _nSamplesPublished += nFlush;
+            _droppedSamples += _unpublishedSamples - nFlush; // what did not fit
+            clearHeldSamples();
+            startAcquisition();
+            timingInSpan.consumeTags(0);
+            std::ignore = timingInSpan.consume(0);
+            return gr::work::Status::OK;
+        }
         // Make acq time a member field and only update if there is new data?
         std::chrono::system_clock::time_point acquisitionTime = std::chrono::system_clock::now();
         const auto                            pollResult      = _picoscope->poll([&](std::span<std::span<const std::int16_t>> data, std::int16_t overflow) {
@@ -187,175 +355,226 @@ public:
                 std::println("Streaming Update: {}; {}; {}; {}; {}", std::chrono::duration_cast<std::chrono::nanoseconds>(thisAcquisitionTime.time_since_epoch()).count(), nSamples, static_cast<float>(nSamples) * 1e9f / sample_rate.value, std::chrono::duration_cast<std::chrono::nanoseconds>(thisAcquisitionTime - lastAcquisitionTime).count(), std::this_thread::get_id());
                 lastAcquisitionTime = thisAcquisitionTime;
             }
-            for (const auto& [channelIdx, channelId, output] : std::views::zip(std::views::iota(0UZ), channel_ids.value, outputs)) {
-                // copy and publish all analog channel data
-                const float voltageMultiplier = channel_ranges[channelIdx] / static_cast<float>(_maxValue);
-                if (nSamples + _unpublishedSamples > availableBuffer) {
-                    samplesDropped = nSamples + _unpublishedSamples - availableBuffer;
-                    nSamples       = availableBuffer - _unpublishedSamples; // we don't want to publish more data than the output buffer can hold
-                }
-                const auto offset = getChannelSetting(std::span(channel_analog_offsets.value), channelIdx, 0.0f);
-                const auto scale  = getChannelSetting(std::span(signal_scales.value), channelIdx, 1.0f);
+            if (nSamples + _unpublishedSamples > availableBuffer) { // keep what fits after the held-back samples, count the rest
+                const std::size_t fits = availableBuffer > _unpublishedSamples ? availableBuffer - _unpublishedSamples : 0UZ;
+                samplesDropped         = nSamples - fits;
+                nSamples               = fits;
+            }
+            for (std::size_t channelIdx = 0UZ; channelIdx < nAcquired; ++channelIdx) {
+                const ChannelConversion conversion = channelConversion(channelIdx);
+                const auto              counts     = data[channelIndices(channelIdx).data];
+                const auto              held       = _heldSamples[channelIdx].append(nSamples);
                 for (std::size_t i = 0; i < nSamples; ++i) {
-                    assert(i + _unpublishedSamples < availableBuffer);
                     if constexpr (std::is_same_v<T, float>) {
-                        output[i + _unpublishedSamples] = offset + scale * voltageMultiplier * static_cast<float>(data[channelIdx][i]);
+                        held[i] = conversion.offset + conversion.gain * static_cast<float>(counts[i]);
                     } else if constexpr (std::is_same_v<T, gr::UncertainValue<float>>) {
-                        output[i + _unpublishedSamples] = gr::UncertainValue(offset + scale * voltageMultiplier * static_cast<float>(data[channelIdx][i]), TPSImpl::uncertainty());
+                        held[i] = gr::UncertainValue(conversion.offset + conversion.gain * static_cast<float>(counts[i]), conversion.uncertainty);
                     } else if constexpr (std::is_same_v<T, int16_t>) {
-                        output[i + _unpublishedSamples] = data[channelIdx][i]; // std::ranges::copy(driverData, output.begin() + static_cast<std::ptrdiff_t>(channel.unpublished.size()));
+                        held[i] = counts[i];
                     }
                 }
-                if (overflow & (1 << channelIdx)) {
-                    output.publishTag(gr::property_map{{gr::tag::kRxOverflow, true}}, 0);
-                }
+            }
+            if (overflow != 0 && nSamples > 0UZ) {
+                _heldOverRange.emplace_back(_unpublishedSamples, overflow);
             }
             if constexpr (TPSImpl::kNDigitalChannels > 0) {
-                for (std::size_t i = 0; i < nSamples; ++i) {
-                    assert(i + _unpublishedSamples < digitalOutSpan.size());
-                    digitalOutSpan[i + _unpublishedSamples] = static_cast<std::uint16_t>(data.back()[i]);
+                if (digitalAcquired) {
+                    std::ranges::transform(data.back().first(nSamples), _heldDigital.append(nSamples).begin(), [](std::int16_t word) { return static_cast<std::uint16_t>(word); });
                 }
             }
         });
-        const auto                            acqStartTime    = acquisitionTime - std::chrono::nanoseconds(static_cast<long>(1e9f / sample_rate * static_cast<float>(nSamples)));
-        acquisitionTime                                       = acquisitionTime - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(static_cast<long>(1e9f / sample_rate * static_cast<float>(nSamples + _unpublishedSamples))));
-        if (!pollResult) {
-            if (verbose_console) {
-                std::println("Error polling: {}@{}L{}", pollResult.error().getDescription(), pollResult.error().location.file_name(), pollResult.error().location.line());
-            }
-            // TODO: forward error to scheduler and stop the block
+        const float                           sampleRate      = applyActualSampleRate();
+        const auto                            acqStartTime    = acquisitionTime - std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples)));
+        acquisitionTime                                       = acquisitionTime - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples + _unpublishedSamples))));
+        if (!pollResult && driverFailed(pollResult.error())) {
+            publishNothing();
+            return gr::work::Status::DONE;
         }
-        if (nSamples + _unpublishedSamples == 0) {
-            for (auto& output : outputs) {
-                output.publish(0);
-            }
-            digitalOutSpan.publish(0);
-            return gr::work::Status::INSUFFICIENT_INPUT_ITEMS; // no new data to be processed
+        // a gap (samples dropped because the outputs were full) is tagged once, on the first sample written after it, with all dropped since
+        const std::optional<std::size_t> droppedBefore = _droppedSamples > 0UZ && nSamples > 0UZ ? std::optional{_droppedSamples} : std::nullopt;
+        _droppedSamples                                = (droppedBefore ? 0UZ : _droppedSamples) + samplesDropped;
+        const bool gap                                 = droppedBefore.has_value() || samplesDropped > 0UZ; // publish all that is written, so no earlier tag is left pending
+        if (nSamples + _unpublishedSamples == 0UZ || nSamples + _unpublishedSamples > availableBuffer) {    // nothing new, or no room for the held samples yet
+            publishNothing();
+            return nSamples + _unpublishedSamples == 0UZ ? gr::work::Status::INSUFFICIENT_INPUT_ITEMS : gr::work::Status::INSUFFICIENT_OUTPUT_ITEMS;
         }
-        // find triggers and match
-        auto tagsDriver         = timingInSpan.rawTags() | std::views::transform([](const auto& t) { return t.map; }) | std::ranges::to<std::vector<gr::property_map>>();
-        auto triggerEdgesDriver = [&]() -> std::vector<std::size_t> {
-            if (trigger_source == "") { // no trigger configured
-                return {};
-            } else if (detail::isAnalogTrigger(trigger_source)) {
-                for (const auto& channelIdx : std::views::iota(0UZ, channel_ids->size())) {
-                    if (channel_ids[channelIdx] == std::string_view{trigger_source}) {
-                        assert(outputs[channelIdx].size() >= _unpublishedSamples + nSamples);
-                        auto result = findAnalogTriggers(channelIdx, std::span(outputs[channelIdx]).subspan(0UZ, _unpublishedSamples + nSamples));
-                        return result;
-                    }
-                }
-                return {}; // the trigger is not one of the enabled channels
-            } else if (const auto digitalTriggerBit = detail::parseDigitalTriggerSource(trigger_source); digitalTriggerBit && static_cast<std::size_t>(digitalTriggerBit.value()) < TPSImpl::kNDigitalChannels * 8) {
-                if constexpr (TPSImpl::kNDigitalChannels > 0) {
-                    const auto result = findDigitalTriggers(digitalTriggerBit.value(), std::span(digitalOutSpan).subspan(0UZ, _unpublishedSamples + nSamples));
-                    return result;
-                }
-                throw gr::exception(std::format("This picoscope model does not support digital triggers: {}", trigger_source.value));
-            } else {
-                throw gr::exception(std::format("Invalid Trigger Source configured: {}", trigger_source.value));
+        if (droppedBefore) {
+            _triggerLevel.reset(); // the trigger state does not continue across dropped samples
+        }
+        const auto newEdges = [&]() -> std::vector<std::size_t> {
+            if (detail::isAnalogTrigger(trigger_source)) {
+                const auto position = static_cast<std::size_t>(std::ranges::distance(channel_ids.value.begin(), std::ranges::find(channel_ids.value, trigger_source.value)));
+                return position < nAcquired ? findAnalogTriggers(position, _heldSamples[position].view().subspan(_unpublishedSamples), _triggerLevel) : std::vector<std::size_t>{};
             }
+            if constexpr (TPSImpl::kNDigitalChannels > 0) {
+                if (const auto pin = detail::parseDigitalTriggerSource(trigger_source); pin && digitalAcquired && *pin < TPSImpl::kNDigitalChannels * 8U) {
+                    return findDigitalTriggers(*pin, _heldDigital.view().subspan(_unpublishedSamples), _triggerLevel);
+                }
+            }
+            return {}; // none configured, or rejected by `configureDevice`
         }();
-        auto matchedTags = _tagMatcher.match(tagsDriver, triggerEdgesDriver, _unpublishedSamples + nSamples, acquisitionTime.time_since_epoch());
-        if (samplesDropped > 0UZ) {
-            _tagMatcher.reset(); // reset the tag matcher whenever we drop samples
+        std::ranges::transform(newEdges, std::back_inserter(_heldEdges), [firstNew = _unpublishedSamples](std::size_t offset) { return firstNew + offset; });
+        auto tagsDriver  = timingInSpan.rawTags() | std::views::transform([](const auto& t) { return t.map; }) | std::ranges::to<std::vector<gr::property_map>>();
+        auto matchedTags = _tagMatcher.match(tagsDriver, _heldEdges, _unpublishedSamples + nSamples, acquisitionTime.time_since_epoch());
+        if (gap) {
+            _tagMatcher.reset(); // the time base does not continue across dropped samples
         }
-
-        for (const auto& [channelIdx, output] : std::views::zip(std::views::iota(0UZ), outputs)) {
-            if (!_signalInfoTagPublished[channelIdx] && matchedTags.processedSamples > 0) {
-                output.publishTag(channelToTagMap(channelIdx, sample_rate), 0);
-                _signalInfoTagPublished[channelIdx] = true;
+        const std::size_t nPublish           = gap ? _unpublishedSamples + nSamples : matchedTags.processedSamples;
+        const auto        publishTagsInOrder = [&](auto& output, std::optional<std::size_t> channelIdx) { // the block's tags first at a shared index
+            std::vector<std::pair<std::size_t, gr::property_map>> blockTags;
+            if (channelIdx) {
+                for (const std::size_t index : overRangeTags(*channelIdx, nPublish)) {
+                    blockTags.emplace_back(index, overRangeTag());
+                }
             }
-            bool chunkStartPublished = false;
+            if (droppedBefore) { // the gap, on the chunk's first new sample (its over-range flag shares the index and follows)
+                blockTags.emplace(std::ranges::lower_bound(blockTags, _unpublishedSamples, {}, &std::pair<std::size_t, gr::property_map>::first), _unpublishedSamples, gr::property_map{{gr::tag::kNDroppedSamples, static_cast<gr::Size_t>(*droppedBefore)}});
+            }
+            if (verbose_console && nSamples > 0UZ && nPublish > _unpublishedSamples) {
+                blockTags.emplace_back(_unpublishedSamples, gr::property_map{{gr::tag::kUserData, gr::property_map{{"chunk_start_time", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(acqStartTime.time_since_epoch()).count())}}}});
+            }
+            auto blockTag = blockTags.begin();
             for (auto& [index, map] : matchedTags.tags) {
-                if (verbose_console && !chunkStartPublished && index > _unpublishedSamples && nSamples > 0 && matchedTags.processedSamples > _unpublishedSamples) {
-                    output.publishTag(gr::property_map{{gr::tag::kUserData, gr::property_map{{"chunk_start_time", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(acqStartTime.time_since_epoch()).count())}}}}, _unpublishedSamples);
-                    chunkStartPublished = true;
+                for (; blockTag != blockTags.end() && blockTag->first <= index; ++blockTag) {
+                    output.publishTag(blockTag->second, blockTag->first);
                 }
                 output.publishTag(map, index);
             }
-            if (verbose_console && !chunkStartPublished && nSamples > 0 && matchedTags.processedSamples > _unpublishedSamples) {
-                output.publishTag(gr::property_map{{gr::tag::kUserData, gr::property_map{{"chunk_start_time", static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(acqStartTime.time_since_epoch()).count())}}}}, _unpublishedSamples);
+            for (; blockTag != blockTags.end(); ++blockTag) {
+                output.publishTag(blockTag->second, blockTag->first);
             }
-            if (samplesDropped > 0UZ) {
-                output.publishTag(gr::property_map{{gr::tag::kNDroppedSamples, static_cast<gr::Size_t>(samplesDropped)}}, _unpublishedSamples + nSamples);
+        };
+
+        copyHeld(nPublish);
+        for (const auto& [channelIdx, output] : std::views::zip(std::views::iota(0UZ), outputs)) {
+            if (!written(channelIdx)) {
+                continue; // publishes nothing
             }
-            output.publish(matchedTags.processedSamples);
+            if (!_signalInfoTagPublished[channelIdx] && nPublish > 0) {
+                output.publishTag(channelToTagMap(channelIdx, sampleRate), 0);
+                _signalInfoTagPublished[channelIdx] = true;
+            }
+            publishTagsInOrder(output, channelIdx);
+            output.publish(nPublish);
         }
 
-        for (auto& [index, map] : matchedTags.tags) {
-            digitalOutSpan.publishTag(map, index);
+        if (digitalWritten) {
+            publishTagsInOrder(digitalOutSpan, std::nullopt);
         }
-        if (samplesDropped > 0UZ) {
-            digitalOutSpan.publishTag(gr::property_map{{gr::tag::kNDroppedSamples, static_cast<gr::Size_t>(samplesDropped)}}, _unpublishedSamples + nSamples);
+        digitalOutSpan.publish(digitalWritten ? nPublish : 0UZ);
+        _nSamplesPublished += nPublish;
+        assert(_unpublishedSamples + nSamples >= nPublish);
+        _unpublishedSamples = _unpublishedSamples + nSamples - nPublish;
+        std::erase_if(_heldOverRange, [nPublish](const auto& flag) { return flag.first < nPublish; });
+        for (auto& flag : _heldOverRange) {
+            flag.first -= nPublish;
+        }
+        assert(matchedTags.processedEdges <= _heldEdges.size());
+        _heldEdges.erase(_heldEdges.begin(), _heldEdges.begin() + static_cast<std::ptrdiff_t>(matchedTags.processedEdges)); // consumed, also one the matcher published up to
+        std::erase_if(_heldEdges, [nPublish](std::size_t index) { return index < nPublish; });                              // published without a tag
+        for (std::size_t& index : _heldEdges) {
+            index -= nPublish;
         }
 
-        digitalOutSpan.publish(matchedTags.processedSamples);
-        _nSamplesPublished += matchedTags.processedSamples;
-        assert(_unpublishedSamples + nSamples >= matchedTags.processedSamples);
-        _unpublishedSamples = _unpublishedSamples + nSamples - matchedTags.processedSamples;
-
-        // consume timing tags
-        if (matchedTags.processedTags > 0) {
-            auto lastTimingSampleIndex = timingInSpan.rawTags()[matchedTags.processedTags - 1].index - timingInSpan.streamIndex + 1;
-            timingInSpan.consumeTags(lastTimingSampleIndex);
-            std::ignore = timingInSpan.consume(lastTimingSampleIndex);
-        } else {
-            timingInSpan.consumeTags(0);
-            std::ignore = timingInSpan.consume(0);
+        // the matched tags by count (a tag sharing a sample with a still unmatched one stays), and the timing samples up to the first
+        // unmatched tag (all of them if there is none), so the timing source never stalls on samples nobody reads
+        const auto  rawTags          = timingInSpan.rawTags();
+        std::size_t samplesToConsume = timingInSpan.size();
+        if (matchedTags.processedTags < static_cast<std::size_t>(std::ranges::distance(rawTags))) {
+            const std::size_t firstUnmatched = (*std::ranges::next(rawTags.begin(), static_cast<std::ptrdiff_t>(matchedTags.processedTags))).index;
+            samplesToConsume                 = firstUnmatched > timingInSpan.streamIndex ? std::min(firstUnmatched - timingInSpan.streamIndex, timingInSpan.size()) : 0UZ;
         }
-        // emit matcher messages
-        for (const auto& msg : matchedTags.messages) {
-            // this->emitErrorMessage(std::format("{}::TimingMatcher", this->name), msg); // if we emmit as an error, it will terminate the processing, which is probably not what we want in most cases
-            if (verbose_console) {
-                std::println("Problem in matcher: {}", msg); // TODO: correctly handle matching messages as soft metainformation instead of hard errors
-            }
+        timingInSpan.consumeRawTags(matchedTags.processedTags);
+        std::ignore = timingInSpan.consume(samplesToConsume);
+        for (const auto& msg : matchedTags.messages) { // dropped or doubtful timing events: for the operator, without stopping the acquisition
+            gr::log::warning("{}: timing matcher: {}", this->name.value, msg);
         }
-        return gr::work::Status::OK;
+        const bool progressed = nPublish > 0UZ || matchedTags.processedTags > 0UZ || samplesToConsume > 0UZ;
+        return progressed ? gr::work::Status::OK : gr::work::Status::INSUFFICIENT_INPUT_ITEMS;
     }
 
     template<gr::OutputSpanLike TOutSpan>
     requires(acquisitionMode == AcquisitionMode::RapidBlock)
-    gr::work::Status processBulk(gr::InputSpanLike auto& timingInSpan, std::span<TOutSpan>& outputs, gr::OutputSpanLike auto& digitalOutSpan) {
-        using TSample  = typename T::value_type;
-        auto armResult = processTagsTriggered(timingInSpan);
-        if (!_isArmed) {
-            if (armResult.arm) {
-                _picoscope->setPaused(false);
-                _isArmed = true;
+    gr::work::Status acquireRapidBlock(gr::InputSpanLike auto& timingInSpan, std::span<TOutSpan> outputs, gr::OutputSpanLike auto& digitalOutSpan) {
+        using TSample = typename T::value_type;
+        // outputs that carry data: connected ones of `channel_ids` (and the digital word, if acquired); the others publish nothing
+        const auto written         = [&](std::size_t k) { return k < channel_ids.value.size() && outputs[k].isConnected; };
+        const bool digitalWritten  = TPSImpl::kNDigitalChannels > 0 && digitalOutSpan.isConnected && (digital_port_enable || detail::isDigitalTrigger(trigger_source));
+        const auto publishCaptures = [&](std::size_t nPublish) {
+            for (std::size_t k = 0UZ; k < outputs.size(); ++k) {
+                outputs[k].publish(written(k) ? nPublish : 0UZ);
             }
-            // todo: check if we really want to return here or if we need to continue to publish existing data
+            digitalOutSpan.publish(digitalWritten ? nPublish : 0UZ);
+        };
+        const auto publishNothing = [&] {
             for (auto& output : outputs) {
                 output.publish(0);
             }
             digitalOutSpan.publish(0);
-            return gr::work::Status::OK; // nothing to do here as the triggering is currently disabled
+            std::ignore = timingInSpan.consume(0);
+        };
+        if (!_picoscope) { // closed by `stop()` (e.g. after `requestStop()`) while this call was scheduled
+            publishNothing();
+            return gr::work::Status::DONE;
         }
-        if (armResult.disarm) {
-            _picoscope->setPaused(true);
-            _isArmed = false; // todo move inside disarm?
+        if (_acquisitionRestartPending) {
+            startAcquisition();
+            publishNothing();
+            return gr::work::Status::OK;
+        }
+        const ArmTransitions transitions = processTagsTriggered(timingInSpan);
+        if (transitions.missedWindows > 0UZ) {
+            gr::log::warning("{}: {} arm window(s) opened and closed before the device could be armed: not captured", this->name.value, transitions.missedWindows);
+        }
+        _isArmed = transitions.armed;
+        _fetchPending |= transitions.disarmed;
+        _picoscope->setPaused(_fetchPending || !_isArmed); // re-armed only once the disarmed acquisition was ended and fetched
+        if (!_isArmed && !_fetchPending) {
+            for (auto& output : outputs) {
+                output.publish(0);
+            }
+            digitalOutSpan.publish(0);
+            return gr::work::Status::INSUFFICIENT_INPUT_ITEMS; // disarmed: idle until an arm tag
+        }
+        std::size_t outputSpace = std::numeric_limits<std::size_t>::max();
+        for (std::size_t k = 0UZ; k < outputs.size(); ++k) {
+            if (written(k)) {
+                outputSpace = std::min(outputSpace, outputs[k].size());
+            }
+        }
+        if (digitalWritten) {
+            outputSpace = std::min(outputSpace, digitalOutSpan.size());
+        }
+        if (outputSpace < n_captures) { // one acquisition delivers up to `n_captures` DataSets per output: fetch it only when all fit
+            for (auto& output : outputs) {
+                output.publish(0);
+            }
+            digitalOutSpan.publish(0);
+            return gr::work::Status::INSUFFICIENT_OUTPUT_ITEMS;
         }
         std::size_t nCaptures  = 0;
         const auto  pollResult = _picoscope->poll([&](const std::span<std::span<const std::int16_t>> data, const std::int16_t overflow) {
             const std::chrono::system_clock::time_point acquisitionTime = std::chrono::system_clock::now();
+            const float                                 sampleRate      = applyActualSampleRate(); // the acquisition may have started within this poll
             for (std::size_t channelIdx = 0; channelIdx < channel_ids.value.size(); channelIdx++) {
-                const float voltageMultiplier  = getChannelSetting(std::span(channel_ranges.value), channelIdx, 5.0f) / static_cast<float>(_maxValue);
-                const auto  driverData         = data[channelIdx];
-                outputs[channelIdx][nCaptures] = createDataset(channelIdx, driverData.size());
-                const auto offset              = getChannelSetting(std::span(signal_offsets.value), channelIdx, 0.0f);
-                const auto scale               = getChannelSetting(std::span(signal_scales.value), channelIdx, 1.0f);
+                if (!written(channelIdx)) {
+                    continue;
+                }
+                const auto [hardwareIdx, dataIdx]  = channelIndices(channelIdx);
+                const ChannelConversion conversion = channelConversion(channelIdx);
+                const auto              driverData = data[dataIdx];
+                outputs[channelIdx][nCaptures]     = createDataset(channelIdx, driverData.size(), sampleRate);
                 for (std::size_t j = 0; j < driverData.size(); ++j) {
                     if constexpr (std::is_same_v<TSample, float>) {
-                        outputs[channelIdx][nCaptures].signal_values[j] = offset + scale * voltageMultiplier * static_cast<float>(driverData[j]);
+                        outputs[channelIdx][nCaptures].signal_values[j] = conversion.offset + conversion.gain * static_cast<float>(driverData[j]);
                     } else if constexpr (std::is_same_v<TSample, gr::UncertainValue<float>>) {
-                        outputs[channelIdx][nCaptures].signal_values[j] = gr::UncertainValue(offset + scale * voltageMultiplier * static_cast<float>(driverData[j]), TPSImpl::uncertainty());
+                        outputs[channelIdx][nCaptures].signal_values[j] = gr::UncertainValue(conversion.offset + conversion.gain * static_cast<float>(driverData[j]), conversion.uncertainty);
                     } else if constexpr (std::is_same_v<TSample, int16_t>) {
-                        outputs[channelIdx][nCaptures].signal_values[j] = driverData[j]; // std::ranges::copy(driverData, output.begin() + static_cast<std::ptrdiff_t>(channel.unpublished.size()));
+                        outputs[channelIdx][nCaptures].signal_values[j] = driverData[j];
                     }
                 }
-                // add Tags
-                if (overflow | (1 << channelIdx)) {
-                    gr::tag::put(outputs[channelIdx][nCaptures].metaInformation(0UZ), gr::tag::kRxOverflow, true);
+                if (overflow & (1 << hardwareIdx)) {
+                    detail::setOverRangeFlag(outputs[channelIdx][nCaptures].metaInformation(0UZ));
                 }
                 if constexpr (std::is_same_v<TSample, float> || std::is_same_v<TSample, std::int16_t>) {
                     gr::dataset::updateMinMax(outputs[channelIdx][nCaptures]);
@@ -364,12 +583,14 @@ public:
                 }
             }
             if constexpr (TPSImpl::kNDigitalChannels > 0) {
-                digitalOutSpan[nCaptures] = createDatasetDigital(data.back().size());
-                for (std::size_t j = 0; j < data.back().size(); ++j) {
-                    if (digital_port_invert_output) {
-                        digitalOutSpan[nCaptures].signal_values[j] = static_cast<std::uint16_t>(~data.back()[j]);
-                    } else {
-                        digitalOutSpan[nCaptures].signal_values[j] = static_cast<std::uint16_t>(data.back()[j]);
+                if (digitalWritten) { // `data.back()` is the digital word only when it was acquired
+                    digitalOutSpan[nCaptures] = createDatasetDigital(data.back().size());
+                    for (std::size_t j = 0; j < data.back().size(); ++j) {
+                        if (digital_port_invert_output) {
+                            digitalOutSpan[nCaptures].signal_values[j] = static_cast<std::uint16_t>(~data.back()[j]);
+                        } else {
+                            digitalOutSpan[nCaptures].signal_values[j] = static_cast<std::uint16_t>(data.back()[j]);
+                        }
                     }
                 }
             }
@@ -378,24 +599,30 @@ public:
             // if the trigger channel is also digitised, we can additionally add other edges within the acquisition window.
             if (detail::isDigitalTrigger(trigger_source)) {
                 if constexpr (TPSImpl::kNDigitalChannels > 0) {
-                    if (const std::expected<uint, gr::Error> digitalPin = detail::parseDigitalTriggerSource(trigger_source); digitalPin) {
-                        triggerOffsets = findDigitalTriggers(digitalPin.value(), digitalOutSpan[nCaptures].signalValues(0UZ));
-                    } else {
-                        throw Error(std::format("Invalid Digital Trigger Source: {}", trigger_source.value));
+                    if (const std::expected<uint, gr::Error> digitalPin = detail::parseDigitalTriggerSource(trigger_source); digitalPin && digitalWritten) {
+                        std::optional<bool> level; // each capture starts from its first sample
+                        triggerOffsets = findDigitalTriggers(digitalPin.value(), digitalOutSpan[nCaptures].signalValues(0UZ), level);
                     }
                 }
             } else {
                 for (const auto& [i, channel] : std::views::zip(std::views::iota(0U), channel_ids.value)) {
-                    if (channel == std::string_view{trigger_source}) {
-                        triggerOffsets = findAnalogTriggers(static_cast<std::size_t>(i), outputs[static_cast<std::size_t>(i)][nCaptures].signalValues(0UZ));
+                    if (channel == std::string_view{trigger_source} && written(i)) {
+                        std::optional<bool> level; // each capture starts from its first sample
+                        triggerOffsets = findAnalogTriggers(static_cast<std::size_t>(i), outputs[static_cast<std::size_t>(i)][nCaptures].signalValues(0UZ), level);
                     }
                 }
             }
-            auto triggerTags   = _tagMatcher.match(_currentTimingTags, triggerOffsets, pre_samples + post_samples, acquisitionTime.time_since_epoch() - std::chrono::nanoseconds(static_cast<long>(1e9f * static_cast<float>(pre_samples + post_samples) / sample_rate)));
+            auto triggerTags = _tagMatcher.match(_currentTimingTags, triggerOffsets, pre_samples + post_samples, acquisitionTime.time_since_epoch() - std::chrono::nanoseconds(static_cast<long>(1e9f * static_cast<float>(pre_samples + post_samples) / sampleRate)));
+            for (const auto& msg : triggerTags.messages) { // dropped or doubtful timing events: for the operator, without stopping the acquisition
+                gr::log::warning("{}: timing matcher: {}", this->name.value, msg);
+            }
             _currentTimingTags = std::move(_nextTimingTags);
             _nextTimingTags.clear();
             if (!triggerTags.tags.empty()) {
                 for (std::size_t channelIdx = 0; channelIdx < channel_ids.value.size(); ++channelIdx) {
+                    if (!written(channelIdx)) {
+                        continue;
+                    }
                     auto& output = outputs[channelIdx][nCaptures];
                     for (auto& [index, map] : triggerTags.tags) {
                         if (static_cast<std::ptrdiff_t>(index) >= 0u) {
@@ -405,25 +632,21 @@ public:
                 }
                 if constexpr (TPSImpl::kNDigitalChannels > 0) {
                     for (auto& [index, map] : triggerTags.tags) {
-                        if (static_cast<std::ptrdiff_t>(index) >= 0u) {
+                        if (digitalWritten && static_cast<std::ptrdiff_t>(index) >= 0u) {
                             digitalOutSpan[nCaptures].timing_events[0].push_back({static_cast<std::ptrdiff_t>(index), map});
                         }
-                    }
-                }
-                if (verbose_console) {
-                    for (const auto& msg : triggerTags.messages) {
-                        // this->emitErrorMessage(std::format("{}::TimingMatcher", this->name), msg);
-                        std::println("Problem in matcher: {}", msg); // TODO: correctly handle matching messages as soft metainformation instead of hard errors
                     }
                 }
             }
             nCaptures++;
         });
-        if (!pollResult) {
-            if (verbose_console) {
-                std::println("Error polling: {}@{}L{}", pollResult.error().getDescription(), pollResult.error().location.file_name(), pollResult.error().location.line());
-            }
-            // TODO: forward error to scheduler and stop the block
+        if (!pollResult && driverFailed(pollResult.error())) {
+            publishCaptures(nCaptures); // captures fetched before the failure
+            return gr::work::Status::DONE;
+        }
+        if (pollResult && _fetchPending) { // a poll while paused ends the running acquisition and fetches its captures
+            _fetchPending = false;
+            _picoscope->setPaused(!_isArmed);
         }
 
         if (nCaptures == 0) { // no new data to publish
@@ -435,11 +658,7 @@ public:
             return gr::work::Status::INSUFFICIENT_INPUT_ITEMS;
         }
 
-        // publish
-        for (std::size_t i = 0; i < outputs.size(); i++) {
-            outputs[i].publish(nCaptures);
-        }
-        digitalOutSpan.publish(nCaptures);
+        publishCaptures(nCaptures);
 
         if (trigger_once) {
             _picoscope->stopAcquisition();
@@ -448,31 +667,42 @@ public:
         return gr::work::Status::OK;
     }
 
-    auto processTagsTriggered(gr::InputSpanLike auto& tagData) {
-        struct TagProcessResult {
-            bool arm    = false;
-            bool disarm = false;
-        } result;
-        bool armed = _isArmed;
-        for (const auto& [i, tag_map] : tagData.tags()) {
-            if (!trigger_arm.value.empty() || !trigger_disarm.value.empty()) {
-                auto tagMapOwned = tag_map.get().owned();
-                if (detail::tagContainsTrigger(tagMapOwned, _armTriggerNameAndCtx)) {
-                    result.arm = true;
-                    armed      = true;
-                    _nextTimingTags.clear();
-                }
-                if (detail::tagContainsTrigger(tagMapOwned, _disarmTriggerNameAndCtx)) {
-                    result.disarm = true;
-                    armed         = false;
+    struct ArmTransitions {
+        bool        armed         = false; // after the batch
+        bool        disarmed      = false; // the acquisition armed when the batch began was disarmed in it
+        std::size_t missedWindows = 0UZ;   // arm windows that opened and closed within the batch, before the device could be armed
+    };
+
+    /// applies the arm and disarm tags of one batch in stream order; the other tags of an armed window go to its acquisition, those of a
+    /// window opened after a disarm in this batch to the next one, and those of a missed window nowhere
+    ArmTransitions processTagsTriggered(gr::InputSpanLike auto& tagData) {
+        ArmTransitions                result{.armed = _isArmed};
+        const bool                    usesArmTags = !trigger_arm.value.empty() || !trigger_disarm.value.empty();
+        bool                          openedHere  = false; // the armed window opened within this batch
+        std::vector<gr::property_map> openedHereTags;
+        for (const auto& [i, tagMap] : tagData.tags()) {
+            if (usesArmTags) {
+                const gr::property_map map = tagMap.get().owned();
+                if (!result.armed && detail::tagContainsTrigger(map, _armTriggerNameAndCtx)) {
+                    result.armed = true;
+                    openedHere   = true;
+                    openedHereTags.clear();
+                } else if (result.armed && detail::tagContainsTrigger(map, _disarmTriggerNameAndCtx)) {
+                    result.armed = false;
+                    result.disarmed |= !openedHere;
+                    result.missedWindows += openedHere ? 1UZ : 0UZ;
+                    openedHere = false;
                 }
             }
-            if (armed) {
-                if (!result.disarm) {
-                    _currentTimingTags.emplace_back(tag_map.get());
-                } else {
-                    _nextTimingTags.emplace_back(tag_map.get());
-                }
+            if (result.armed) {
+                (openedHere ? openedHereTags : _currentTimingTags).emplace_back(tagMap.get());
+            }
+        }
+        if (openedHere) {
+            if (result.disarmed) { // starts after the disarmed acquisition was fetched
+                _nextTimingTags = std::move(openedHereTags);
+            } else {
+                std::ranges::move(openedHereTags, std::back_inserter(_currentTimingTags));
             }
         }
         std::ignore = tagData.consume(tagData.size());
@@ -489,20 +719,64 @@ public:
     }
 
     [[nodiscard]] gr::property_map channelToTagMap(std::size_t channelIdx, float sampleRate) {
-        const float offset = getChannelSetting(std::span(signal_offsets.value), channelIdx, 0.0f);
-        const float range  = getChannelSetting(std::span(channel_ranges.value), channelIdx, 0.0f);
-        return {
+        gr::property_map info{
             {gr::tag::kSignalName, getChannelSetting(std::span(signal_names.value), channelIdx, {})},
             {gr::tag::kSampleRate, sampleRate},
             {gr::tag::kSignalQuantity, getChannelSetting(std::span(signal_quantities.value), channelIdx, {})},
-            {gr::tag::kSignalUnit, getChannelSetting(std::span(signal_units.value), channelIdx, {})},
-            {gr::tag::kSignalMin, offset - range},
-            {gr::tag::kSignalMax, offset + range},
         };
+        const ChannelConversion conversion = channelConversion(channelIdx);
+        if constexpr (kRawCounts) { // the limits of the counts, and what converts them: y = gain · c + offset
+            const float maxCount = static_cast<float>(_picoscope->maxValue());
+            info.insert_or_assign(gr::tag::kSignalUnit, std::string{"counts"});
+            info.insert_or_assign(gr::tag::kSignalMin, -maxCount);
+            info.insert_or_assign(gr::tag::kSignalMax, maxCount);
+            info.insert_or_assign(gr::tag::kUserData, gr::property_map{{"conversion_gain", conversion.gain}, {"conversion_offset", conversion.offset}, {"physical_unit", getChannelSetting(std::span(signal_units.value), channelIdx, {})}});
+        } else { // the input range, converted
+            const float maxCount = static_cast<float>(_picoscope->maxValue());
+            const float lower    = conversion.offset - conversion.gain * maxCount;
+            const float upper    = conversion.offset + conversion.gain * maxCount;
+            info.insert_or_assign(gr::tag::kSignalUnit, getChannelSetting(std::span(signal_units.value), channelIdx, {}));
+            info.insert_or_assign(gr::tag::kSignalMin, std::min(lower, upper));
+            info.insert_or_assign(gr::tag::kSignalMax, std::max(lower, upper));
+        }
+        return info;
+    }
+
+    struct ChannelIndices {
+        std::size_t hardware; // in `TPSImpl::kOutputs`, and the bit in the driver's over-range field
+        std::size_t data;     // in the driver's per-poll spans, which hold the enabled channels in hardware order
+    };
+
+    /// where output `position` (`channel_ids[position]`) is in the driver's numbering
+    [[nodiscard]] ChannelIndices channelIndices(std::size_t position) const {
+        const auto hardwareIndex = [](std::string_view id) {
+            const std::optional<ChannelName> channel = toChannel(id);
+            return static_cast<std::size_t>(std::ranges::distance(TPSImpl::kOutputs.begin(), std::ranges::find_if(TPSImpl::kOutputs, [&channel](const auto& output) { return channel == output.first; })));
+        };
+        const std::size_t hardware = hardwareIndex(channel_ids.value[position]);
+        return {.hardware = hardware, .data = static_cast<std::size_t>(std::ranges::count_if(channel_ids.value, [&](const std::string& id) { return hardwareIndex(id) < hardware; }))};
+    }
+
+    struct ChannelConversion {
+        float gain;        // s · R / M
+        float offset;      // o − s · a
+        float uncertainty; // |s| · σ(input), σ at least the quantisation step R / (M √3)
+    };
+
+    /// counts → input-referred physical value `y = s · (c · R / M − a) + o`: R the range the device uses, M its maximum count,
+    /// a the analog offset it adds before the ADC, s and o `signal_scales` and `signal_offsets`
+    [[nodiscard]] ChannelConversion channelConversion(std::size_t position) const {
+        const float range        = toAnalogChannelRangeValue(_picoscope->getChannelConfig(channelIndices(position).hardware).range);
+        const float maxCount     = static_cast<float>(_picoscope->maxValue());
+        const float analogOffset = getChannelSetting(std::span(channel_analog_offsets.value), position, 0.0f);
+        const float scale        = getChannelSetting(std::span(signal_scales.value), position, 1.0f);
+        const float offset       = getChannelSetting(std::span(signal_offsets.value), position, 0.0f);
+        const float quantisation = range / (maxCount * std::sqrt(3.f));
+        return {.gain = scale * range / maxCount, .offset = offset - scale * analogOffset, .uncertainty = std::abs(scale) * std::hypot(TPSImpl::uncertainty(), quantisation)};
     }
 
     template<typename P>
-    static P getChannelSetting(const std::span<P> settingsArray, const std::size_t i, const P& defaultValue) {
+    static std::remove_cv_t<P> getChannelSetting(const std::span<P> settingsArray, const std::size_t i, const std::type_identity_t<std::remove_cv_t<P>>& defaultValue) {
         if (settingsArray.size() > i) {
             return settingsArray[i];
         } else if (settingsArray.size() == 1UZ) {
@@ -531,25 +805,7 @@ public:
         if (!_picoscope || serial_number != getOldSettingsSerialNumber()) {
             _picoscope.emplace(serial_number, verbose_console);
         }
-        std::set<std::size_t> configuredSuccessfully{};
-        for (const auto& [i, channelName] : std::views::zip(std::views::iota(0UZ), _picoscope->getChannelIds())) {
-            ChannelConfig channelConfig = _picoscope->getChannelConfig(i);
-            if (auto j = findChannelSettingIndex(channelName)) {
-                configuredSuccessfully.insert(*j);
-                channelConfig.enable   = true;
-                channelConfig.range    = toAnalogChannelRange(getChannelSetting(std::span(channel_ranges.value), *j, 5.0f)).value_or(AnalogChannelRange::ps5V);
-                channelConfig.offset   = getChannelSetting(std::span(channel_analog_offsets.value), *j, 0.0f);
-                channelConfig.coupling = detail::convertToEnum<Coupling>(getChannelSetting(std::span(channel_couplings.value), *j, std::string{"DC"}));
-            } else {
-                channelConfig.enable = false;
-            }
-            _picoscope->configureChannel(i, channelConfig);
-        }
-        for (std::size_t i = 0; i < channel_ids.value.size(); i++) {
-            if (!configuredSuccessfully.contains(i)) {
-                throw Error(std::format("Invalid channel name: {}", channel_ids.value[i]));
-            }
-        }
+        configureDevice();
 
         if (newSettings.contains("trigger_arm") || newSettings.contains("trigger_disarm")) {
             _armTriggerNameAndCtx    = detail::createTriggerNameAndCtx(trigger_arm);
@@ -560,69 +816,76 @@ public:
             }
         }
 
-        if (newSettings.contains("trigger_source")) {
-            if (detail::isDigitalTrigger(trigger_source)) {
-                if (const auto parseRes = detail::parseDigitalTriggerSource(trigger_source); parseRes.has_value()) {
-                    TriggerConfig trigger{.source = parseRes.value(), .direction = trigger_direction, .threshold = static_cast<std::int16_t>(trigger_threshold * 5.0f * 32767.0f), .delay = 0U, .auto_trigger_ms = 0U};
-                    if (verbose_console) {
-                        std::println("set trigger source: {}, treshold={} ({})", trigger_source, trigger.threshold, trigger_threshold);
-                    }
-                    _picoscope->configureTrigger(trigger);
-                } else {
-                    this->emitErrorMessage(std::format("{}::settingsChanged()", this->name), parseRes.error());
-                }
-            } else if (detail::isAnalogTrigger(trigger_source)) {
-                if (const auto parseRes = magic_enum::enum_cast<ChannelName>(trigger_source); parseRes.has_value()) {
-                    TriggerConfig trigger{.source = parseRes.value(), .direction = trigger_direction, .threshold = static_cast<std::int16_t>(trigger_threshold * 5.0f * 32767.0f), .delay = 0U, .auto_trigger_ms = 0U};
-                    if (verbose_console) {
-                        std::println("set trigger source: {}, threshold={} ({})", trigger_source, trigger.threshold, trigger_threshold);
-                    }
-                    _picoscope->configureTrigger(trigger);
-                } else {
-                    this->emitErrorMessage(std::format("{}::settingsChanged()", this->name), gr::Error(std::format("Invalid trigger source: {}", trigger_source)));
-                }
-            } else if (trigger_source.value.empty()) {
-                if (const auto parseRes = detail::parseDigitalTriggerSource(trigger_source); parseRes.has_value()) {
-                    TriggerConfig trigger{.source = {}, .direction = trigger_direction, .threshold = static_cast<std::int16_t>(trigger_threshold * 5.0f * 32767.0f), .delay = 0U, .auto_trigger_ms = 0U};
-                    if (verbose_console) {
-                        std::println("clear trigger source");
-                    }
-                    _picoscope->configureTrigger(trigger);
-                } else {
-                    this->emitErrorMessage(std::format("{}::settingsChanged()", this->name), parseRes.error());
-                }
-            } else {
-                this->emitErrorMessage(std::format("{}::settingsChanged()", this->name), gr::Error("Unsupported trigger name"));
-            }
+        constexpr std::array kAcquisitionSettings{"serial_number", "sample_rate", "pre_samples", "post_samples", "n_captures", "channel_ids", "channel_ranges", "channel_analog_offsets", "channel_couplings", "trigger_source", "trigger_threshold", "trigger_direction", "digital_port_enable", "signal_scales", "signal_offsets"};
+        if (gr::lifecycle::isActive(this->state()) && std::ranges::any_of(kAcquisitionSettings, [&newSettings](const char* key) { return newSettings.contains(key); })) {
+            _acquisitionRestartPending = true;
         }
     }
 
     void start() {
-        if (acquisitionMode == AcquisitionMode::Streaming) { // Warn users if they set up streaming acquisition with small buffer sizes
-            // since there is no internal buffering, if the picoscope driver provides bigger chunks than the output buffers, it will have to drop samples.
-            for (const auto& [i, port] : std::views::zip(std::views::iota(0U), out)) {
-                if (port.bufferSize() < 10000) {
+        if (acquisitionMode == AcquisitionMode::Streaming) { // an output that carries data drops samples whenever its buffer cannot take a driver chunk
+            for (const auto& [i, port] : std::views::zip(std::views::iota(0UZ), out) | std::views::take(channel_ids.value.size())) {
+                if (port.isConnected() && port.bufferSize() < 10000) {
                     this->emitErrorMessage(std::format("{}::start()", this->name), gr::Error(std::format("Buffer size seems very small for streaming acquisition: port out[{}], {} samples", i, port.bufferSize())));
                 }
             }
-            if (digitalOut.bufferSize() < 10000) {
+            const bool digitalAcquired = TPSImpl::kNDigitalChannels > 0 && (digital_port_enable || detail::isDigitalTrigger(trigger_source));
+            if (digitalAcquired && digitalOut.isConnected() && digitalOut.bufferSize() < 10000) {
                 this->emitErrorMessage(std::format("{}::start()", this->name), gr::Error(std::format("Buffer size seems very small for streaming acquisition: port digitalOut, {} samples", digitalOut.bufferSize())));
             }
+        } else {
+            for (const auto& [i, port] : std::views::zip(std::views::iota(0UZ), out | std::views::take(channel_ids.value.size()))) {
+                if (port.bufferSize() < n_captures) {
+                    this->emitErrorMessage(std::format("{}::start()", this->name), gr::Error(std::format("port out[{}] holds {} DataSets, fewer than n_captures = {}: no acquisition can be published", i, port.bufferSize(), n_captures.value)));
+                }
+            }
         }
-        initialize();
-        _tagMatcher.reset();
-        _picoscope->poll();
+        clearHeldSamples(); // a previous run's samples are stale
+        _droppedSamples    = 0UZ;
+        _nSamplesPublished = 0UZ;
+        _isArmed           = false;
+        _currentTimingTags.clear();
+        _nextTimingTags.clear();
+        startAcquisition();                           // the loop polls: a poll without a data handler here would drop the data it fetches
+        if (gr::lifecycle::isActive(this->state())) { // the loop's own condition: a `start()` outside the lifecycle (opening the unit early) only opens it
+            _ioTask.start([this] { acquisitionLoop(); });
+        }
     }
 
     void stop() {
-        _picoscope->stopAcquisition();
-        _picoscope = std::nullopt;
+        if (!_ioTask.stopAndJoin()) { // called from the acquisition loop itself (`requestStop()`): it closes the unit when it exits
+            return;
+        }
+        closeUnit();
     }
 
-    void initialize() {
+    void closeUnit() {
+        if (_picoscope) {
+            _picoscope->stopAcquisition();
+            _picoscope.reset(); // closes the unit, so that another process can open it
+        }
+    }
+
+    void clearHeldSamples() {
+        _unpublishedSamples = 0UZ;
+        std::ranges::for_each(_heldSamples, &detail::HeldSamples<THeldSample>::clear);
+        _heldDigital.clear();
+        _heldOverRange.clear();
+        _heldEdges.clear();
+        _triggerLevel.reset();
+    }
+
+    /// opens the unit if it is closed (with all channel and trigger settings), then starts acquiring with the current settings
+    void startAcquisition() {
         if (!_picoscope) {
             _picoscope.emplace(serial_number, verbose_console);
+            configureDevice();
         }
+        _acquisitionRestartPending = false;
+        _fetchPending              = false; // a restart ends the running acquisition
+        _reportedSampleRate        = 0.f;
+        _signalInfoTagPublished.fill(false);
+        _tagMatcher.reset();
         if constexpr (acquisitionMode == AcquisitionMode::Streaming) {
             _picoscope->startStreamingAcquisition(sample_rate, digital_port_enable || detail::isDigitalTrigger(trigger_source));
         } else {
@@ -632,7 +895,7 @@ public:
                     if (verbose_console) {
                         std::println("Acquisition finished");
                     }
-                    this->progress->incrementAndGet();
+                    this->notifyProgress(); // the driver calls this from its own thread: wake a parked scheduler
                 },
                 digital_port_enable || detail::isDigitalTrigger(trigger_source));
         }
@@ -642,7 +905,112 @@ public:
         }
     }
 
-    constexpr T createDataset(const std::size_t channelIdx, std::size_t nSamples)
+    /// one failure channel for driver errors: each is logged; `true` once the wrapper's retries are exhausted, after telling the flow graph
+    [[nodiscard]] bool driverFailed(const Error& error) {
+        if (!_picoscope->retriesExhausted()) {
+            gr::log::warning("{}: driver error, retrying: {} ({})", this->name.value, error.getDescription(), error.getError());
+            return false;
+        }
+        this->emitErrorMessage(std::format("{}::acquisitionLoop()", this->name), gr::Error(std::format("driver error, retries exhausted: {} ({})", error.getDescription(), error.getError())));
+        return true;
+    }
+
+    /// the driver's actual sampling rate once acquiring, else the requested `sample_rate`; hands it to the matcher and logs a deviation once per change
+    float applyActualSampleRate() {
+        const float actual = _picoscope ? _picoscope->actualSampleRate() : 0.f;
+        if (actual <= 0.f) {
+            return sample_rate;
+        }
+        if (actual != _reportedSampleRate) {
+            _reportedSampleRate    = actual;
+            _tagMatcher.sampleRate = actual;
+            if (std::abs(actual - sample_rate) > 1e-6f * sample_rate) {
+                gr::log::info("{}: sample_rate {} Hz requested, the device samples at {} Hz", this->name.value, sample_rate.value, actual);
+            }
+        }
+        return actual;
+    }
+
+    /// channel and trigger configuration from the current settings; the wrapper applies what changed on its next poll
+    void configureDevice() {
+        std::set<std::size_t> configuredSuccessfully{};
+        for (const auto& [i, channelName] : std::views::zip(std::views::iota(0UZ), _picoscope->getChannelIds())) {
+            ChannelConfig channelConfig = _picoscope->getChannelConfig(i);
+            if (auto j = findChannelSettingIndex(channelName)) {
+                configuredSuccessfully.insert(*j);
+                channelConfig.enable                       = true;
+                channelConfig.range                        = toAnalogChannelRange(getChannelSetting(std::span(channel_ranges.value), *j, 5.0f)).value_or(AnalogChannelRange::ps5V);
+                channelConfig.offset                       = getChannelSetting(std::span(channel_analog_offsets.value), *j, 0.0f);
+                const std::string             couplingName = getChannelSetting(std::span(channel_couplings.value), *j, std::string{"DC"});
+                const std::optional<Coupling> coupling     = magic_enum::enum_cast<Coupling>(couplingName, magic_enum::case_insensitive);
+                if (!coupling) {
+                    this->emitErrorMessage("configureDevice()", gr::Error(std::format("invalid channel_couplings entry: {}", couplingName)));
+                    return;
+                }
+                channelConfig.coupling = *coupling;
+            } else {
+                channelConfig.enable = false;
+            }
+            _picoscope->configureChannel(i, channelConfig);
+        }
+        for (std::size_t i = 0; i < channel_ids.value.size(); i++) {
+            if (!configuredSuccessfully.contains(i)) {
+                this->emitErrorMessage("configureDevice()", gr::Error(std::format("Invalid channel name: {}", channel_ids.value[i])));
+                return;
+            }
+        }
+
+        TriggerConfig trigger{.direction = trigger_direction, .threshold = trigger_threshold, .delay = 0U, .auto_trigger_ms = 0U};
+        if (detail::isDigitalTrigger(trigger_source)) {
+            const auto pin = detail::parseDigitalTriggerSource(trigger_source);
+            if (!pin) {
+                this->emitErrorMessage("configureDevice()", pin.error());
+                return;
+            }
+            if (*pin >= TPSImpl::kNDigitalChannels) {
+                this->emitErrorMessage("configureDevice()", gr::Error(std::format("trigger_source {}: this model has {} digital inputs", trigger_source.value, TPSImpl::kNDigitalChannels)));
+                return;
+            }
+            if (std::abs(trigger_threshold) > detail::kLogicLevelRangeVolts) {
+                this->emitErrorMessage("configureDevice()", gr::Error(std::format("digital trigger_threshold {} V is outside the ±{} V logic-level range", trigger_threshold.value, detail::kLogicLevelRangeVolts)));
+                return;
+            }
+            trigger.source = pin.value();
+        } else if (detail::isAnalogTrigger(trigger_source)) {
+            const auto channel = magic_enum::enum_cast<ChannelName>(trigger_source.value);
+            if (!channel) {
+                this->emitErrorMessage("configureDevice()", gr::Error(std::format("Invalid trigger source: {}", trigger_source.value)));
+                return;
+            }
+            // trigger_threshold is in the trigger channel's output units: volts at the ADC = (thr − o) / s + a
+            const std::optional<std::size_t> position     = findChannelSettingIndex(*channel);
+            const float                      scale        = position ? getChannelSetting(std::span(signal_scales.value), *position, 1.0f) : 1.0f;
+            const float                      offset       = position ? getChannelSetting(std::span(signal_offsets.value), *position, 0.0f) : 0.0f;
+            const float                      analogOffset = position ? getChannelSetting(std::span(channel_analog_offsets.value), *position, 0.0f) : 0.0f;
+            const auto                       hardwareIdx  = static_cast<std::size_t>(*channel);
+            const float                      range        = hardwareIdx < TPSImpl::kNAnalogChannels ? toAnalogChannelRangeValue(_picoscope->getChannelConfig(hardwareIdx).range) : 5.f;
+            trigger.threshold                             = (trigger_threshold - offset) / scale + analogOffset;
+            if (std::abs(trigger.threshold) > range) {
+                this->emitErrorMessage("configureDevice()", gr::Error(std::format("trigger_threshold {} is {} V at the ADC, outside the ±{} V range of channel {}", trigger_threshold.value, trigger.threshold, range, trigger_source.value)));
+                return;
+            }
+            if (scale < 0.f) { // the output falls where the ADC value rises
+                switch (trigger_direction.value) {
+                case TriggerDirection::Rising: trigger.direction = TriggerDirection::Falling; break;
+                case TriggerDirection::Falling: trigger.direction = TriggerDirection::Rising; break;
+                case TriggerDirection::High: trigger.direction = TriggerDirection::Low; break;
+                case TriggerDirection::Low: trigger.direction = TriggerDirection::High; break;
+                }
+            }
+            trigger.source = channel.value();
+        }
+        if (verbose_console) {
+            gr::log::info("{}: trigger source '{}', threshold {} V at the ADC ({} set)", this->name.value, trigger_source.value, trigger.threshold, trigger_threshold.value);
+        }
+        _picoscope->configureTrigger(trigger);
+    }
+
+    constexpr T createDataset(const std::size_t channelIdx, std::size_t nSamples, float sampleRate)
     requires(acquisitionMode == AcquisitionMode::RapidBlock)
     {
         using TSample = typename T::value_type;
@@ -667,8 +1035,8 @@ public:
         // generate time axis
         int         i            = 0;
         const auto  pre          = static_cast<int>(pre_samples);
-        const float samplePeriod = 1.0f / sample_rate;
-        std::ranges::generate(ds.axis_values[0], [&i, pre, samplePeriod]() {
+        const float samplePeriod = 1.0f / sampleRate;
+        std::ranges::generate(ds.axis_values[0], [&]() {
             if constexpr (std::is_same_v<TSample, float> || std::is_same_v<TSample, gr::UncertainValue<float>>) {
                 float t = static_cast<float>(i - pre) * samplePeriod;
                 ++i;
@@ -682,7 +1050,7 @@ public:
         });
 
         ds.meta_information.resize(1);
-        ds.meta_information[0] = channelToTagMap(channelIdx, sample_rate);
+        ds.meta_information[0] = channelToTagMap(channelIdx, sampleRate);
         return ds;
     }
 
@@ -700,19 +1068,26 @@ public:
         int        i   = 0;
         const auto pre = static_cast<int>(pre_samples);
         ds.axis_values.resize(1);
+        ds.axis_values[0].resize(nSamples);
         std::ranges::generate(ds.axis_values[0], [&i, pre]() { return static_cast<std::uint16_t>(i++ - pre); });
         return ds;
     }
 
+    /// edges of output `position`, the trigger channel, in `samples`: compared in their unit (counts for raw output), see `detail::findEdges`
     template<typename TSample>
-    std::vector<std::size_t> findAnalogTriggers(const std::size_t triggerIdx, std::span<TSample> samples) {
+    std::vector<std::size_t> findAnalogTriggers(const std::size_t triggerIdx, std::span<TSample> samples, std::optional<bool>& level) {
         using enum TriggerDirection;
         if (samples.empty()) {
             return {};
         }
 
         std::vector<std::size_t> triggerOffsets; // relative offset of detected triggers
-        const float              band = channel_ranges[triggerIdx] / 100.f;
+        // compare in the samples' unit: counts for raw output, the output unit otherwise; hysteresis 1 % of full scale
+        const ChannelConversion conversion = channelConversion(triggerIdx);
+        const float             maxCount   = static_cast<float>(_picoscope->maxValue());
+        const float             threshold  = kRawCounts ? (trigger_threshold - conversion.offset) / conversion.gain : trigger_threshold.value;
+        const float             band       = (kRawCounts ? 1.f : std::abs(conversion.gain)) * maxCount / 100.f;
+        const bool              rising     = (trigger_direction == Rising || trigger_direction == High) != (kRawCounts && conversion.gain < 0.f); // counts fall where the output rises
 
         const auto toFloat = [](TSample raw) {
             if constexpr (std::is_same_v<TSample, float>) {
@@ -726,30 +1101,31 @@ public:
             }
         };
 
-        bool triggerState = toFloat(samples[0]) >= trigger_threshold;
-        if (trigger_direction == Rising || trigger_direction == High) {
+        bool triggerState = level.value_or(toFloat(samples[0]) >= threshold);
+        if (rising) {
             for (std::size_t i = 0; i < samples.size(); i++) {
-                if (const float value = toFloat(samples[i]); !triggerState && (value >= trigger_threshold)) {
+                if (const float value = toFloat(samples[i]); !triggerState && (value >= threshold)) {
                     triggerState = true;
                     triggerOffsets.push_back(i);
-                } else if (triggerState && (value <= trigger_threshold - band)) {
+                } else if (triggerState && (value <= threshold - band)) {
                     triggerState = false;
                 }
             }
-        } else if (trigger_direction == Falling || trigger_direction == Low) {
+        } else {
             for (std::size_t i = 0; i < samples.size(); i++) {
-                if (const float value = toFloat(samples[i]); triggerState && (value <= trigger_threshold)) {
+                if (const float value = toFloat(samples[i]); triggerState && (value <= threshold)) {
                     triggerState = false;
                     triggerOffsets.push_back(i);
-                } else if (!triggerState && (value >= trigger_threshold + band)) {
+                } else if (!triggerState && (value >= threshold + band)) {
                     triggerState = true;
                 }
             }
         }
+        level = triggerState;
         return triggerOffsets;
     }
 
-    std::vector<std::size_t> findDigitalTriggers(const uint digitalChannelNumber, std::span<std::uint16_t> samples)
+    std::vector<std::size_t> findDigitalTriggers(const uint digitalChannelNumber, std::span<std::uint16_t> samples, std::optional<bool>& level)
     requires(TPSImpl::kNDigitalChannels > 0)
     {
         using enum TriggerDirection;
@@ -760,7 +1136,7 @@ public:
 
         std::vector<std::size_t> triggerOffsets;
 
-        bool triggerState = (samples[0] & mask) > 0;
+        bool triggerState = level.value_or((samples[0] & mask) > 0);
         if (trigger_direction == Rising || trigger_direction == High) {
             for (std::size_t i = 0; i < samples.size(); i++) {
                 if (!triggerState && (samples[i] & mask)) {
@@ -780,6 +1156,7 @@ public:
                 }
             }
         }
+        level = triggerState;
         return triggerOffsets;
     }
 };

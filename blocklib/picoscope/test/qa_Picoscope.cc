@@ -102,6 +102,7 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
         {"channel_ranges", std::vector<float>{5.f}},
         {"trigger_threshold", 0.0f},
         {"channel_couplings", std::vector<std::string>{"AC"}},
+        {"digital_port_enable", testDigitalOutput},
         {"digital_port_invert_output", digitalPortInvertOutput},
     };
     if (!triggerSource.empty()) {
@@ -164,15 +165,12 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
         }
     }
 
-    expect(eq(sinkB._nSamplesProduced, nCaptures)); // empty DataSets are published if channel is not active, TODO: this logic can be changed later
-    expect(eq(sinkB._samples.size(), nCaptures));
-    if (sinkB._samples.size() >= nCaptures) {
-        for (std::size_t iC = 0; iC < sinkB._samples.size(); iC++) {
-            expect(eq(sinkB._samples[iC].signal_values.size(), 0UZ));
-        }
-    }
+    expect(eq(sinkB._nSamplesProduced, 0UZ)) << "out#1 is beyond channel_ids: it publishes nothing";
 
-    if constexpr (PicoscopeT::kNDigitalChannels > 0) {
+    const bool digitalAcquired = TPSImpl::kNDigitalChannels > 0 && (testDigitalOutput || fair::picoscope::detail::isDigitalTrigger(triggerSource));
+    if (!digitalAcquired) {
+        expect(eq(sinkDigital._nSamplesProduced, 0UZ)) << "digital inputs not acquired: digitalOut publishes nothing";
+    } else {
         expect(eq(sinkDigital._nSamplesProduced, nCaptures)); // number of DataSets
         expect(eq(sinkDigital._samples.size(), nCaptures));   // number of DataSets
         if (sinkDigital._samples.size() >= nCaptures) {
@@ -221,6 +219,7 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
         {"signal_units", std::vector<std::string>{"Test unit"}},
         {"channel_ranges", std::vector<float>{5.f}},
         {"channel_couplings", std::vector<std::string>{"AC"}},
+        {"digital_port_enable", testDigitalOutput},
         {"digital_port_invert_output", digitalPortInvertOutput},
     });
 
@@ -272,17 +271,28 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
     }
 
     expect(ge(sinkA._nSamplesProduced, static_cast<std::size_t>(sampleRate)));
-    expect(le(sinkA._nSamplesProduced, static_cast<std::size_t>(15.0f * sampleRate))); // 2 seconds
-    expect(le(sinkA._nSamplesProduced, sinkDigital._nSamplesProduced));
+    expect(le(sinkA._nSamplesProduced, static_cast<std::size_t>(15.0f * sampleRate))); // at most the test's 15 s
+    if (TPSImpl::kNDigitalChannels > 0 && testDigitalOutput) {
+        expect(le(sinkA._nSamplesProduced, sinkDigital._nSamplesProduced));
+    } else {
+        expect(eq(sinkDigital._nSamplesProduced, 0UZ)) << "digital inputs not acquired: digitalOut publishes nothing";
+    }
     expect(ge(tagMonitor._tags.size(), 1UZ));
     if (tagMonitor._tags.size() == 1UZ) {
         const auto& tag = tagMonitor._tags[0];
         expect(eq(tag.index, 0UZ));
-        expect(eq(tag.map.template value_or<float>(tag::kSampleRate, INFINITY), sampleRate));
+        expect(approx(tag.map.template value_or<float>(tag::kSampleRate, INFINITY), sampleRate, sampleRate * 1e-3f)) << "the device's actual rate, within a timebase step of the requested one";
         expect(eq(tag.map.template value_or<std::string>(tag::kSignalName, std::string{}), "Test signal"s));
-        expect(eq(tag.map.template value_or<std::string>(tag::kSignalUnit, std::string{}), "Test unit"s));
-        expect(eq(tag.map.template value_or<float>(tag::kSignalMin, INFINITY), -5.f));
-        expect(eq(tag.map.template value_or<float>(tag::kSignalMax, INFINITY), 5.f));
+        if constexpr (std::is_same_v<T, std::int16_t>) { // raw counts: the device's full scale, in counts
+            const float maxCount = tag.map.template value_or<float>(tag::kSignalMax, INFINITY);
+            expect(eq(tag.map.template value_or<std::string>(tag::kSignalUnit, std::string{}), "counts"s));
+            expect(maxCount == 32767.f || maxCount == 32512.f) << std::format("full scale {}", maxCount);
+            expect(eq(tag.map.template value_or<float>(tag::kSignalMin, INFINITY), -maxCount));
+        } else { // ±5 V range, no offsets: the input range
+            expect(eq(tag.map.template value_or<std::string>(tag::kSignalUnit, std::string{}), "Test unit"s));
+            expect(eq(tag.map.template value_or<float>(tag::kSignalMin, INFINITY), -5.f));
+            expect(eq(tag.map.template value_or<float>(tag::kSignalMax, INFINITY), 5.f));
+        }
     }
 
     // Digital output testing relies on the actual test setup.
@@ -405,17 +415,16 @@ const boost::ut::suite PicoscopeTests = [] {
         expect(eq(sinkA._nSamplesProduced, kNCaptures));
         expect(eq(sinkB._nSamplesProduced, kNCaptures));
         expect(eq(sinkC._nSamplesProduced, kNCaptures));
-        expect(eq(sinkD._nSamplesProduced, kNCaptures)); // empty DataSets
+        expect(eq(sinkD._nSamplesProduced, 0UZ)) << "out#3 is beyond channel_ids: it publishes nothing";
 
-        const bool allSameSize = sinkA._samples.size() == sinkB._samples.size() && sinkB._samples.size() == sinkC._samples.size() && sinkC._samples.size() == sinkD._samples.size();
+        const bool allSameSize = sinkA._samples.size() == sinkB._samples.size() && sinkB._samples.size() == sinkC._samples.size();
         expect(allSameSize);
 
-        if (sinkA._samples.size() >= kNCaptures) {
+        if (allSameSize && sinkA._samples.size() >= kNCaptures) {
             for (std::size_t iC = 0; iC < sinkA._samples.size(); iC++) {
                 expect(eq(sinkA._samples[iC].signal_values.size(), kTotalSamples));
                 expect(eq(sinkB._samples[iC].signal_values.size(), kTotalSamples));
                 expect(eq(sinkC._samples[iC].signal_values.size(), kTotalSamples));
-                expect(eq(sinkD._samples[iC].signal_values.size(), 0UZ));
             }
         }
     });
@@ -632,7 +641,9 @@ const boost::ut::suite PicoscopeTests = [] {
         constexpr gr::Size_t kPostSamples  = 1000;
         constexpr gr::Size_t kPreSamples   = 5;
         constexpr gr::Size_t kTotalSamples = kPostSamples + kPreSamples;
-        constexpr auto       kTestDuration = 12s;
+        constexpr auto       kOpenTime     = 10s; // a 4824A takes about 5 s to open (asynchronously, after RUNNING): arm only after that
+        constexpr auto       kTestDuration = kOpenTime + 12s;
+        constexpr auto       kOpenSamples  = static_cast<std::uint64_t>(kSampleRate) * static_cast<std::uint64_t>(kOpenTime.count());
         constexpr gr::Size_t kNCaptures    = 10;
 
         const auto createTriggerPropertyMap = [](const std::string& triggerName, const std::string& context, std::uint64_t time, float offset = 0.f) { //
@@ -654,8 +665,8 @@ const boost::ut::suite PicoscopeTests = [] {
         });
 
         clockSrc.tags = {
-            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = 1000, .map = createTriggerPropertyMap("CMD_BP_START", "FAIR.SELECTOR.C=1:S=1:P=1", static_cast<std::uint64_t>(1000))}, //
-            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = 6000, .map = createTriggerPropertyMap("CMD_BP_STOP", "FAIR.SELECTOR.C=1:S=1:P=1", static_cast<std::uint64_t>(6000))},  // disarm trigger
+            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = kOpenSamples + 1000, .map = createTriggerPropertyMap("CMD_BP_START", "FAIR.SELECTOR.C=1:S=1:P=1", kOpenSamples + 1000)}, //
+            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = kOpenSamples + 6000, .map = createTriggerPropertyMap("CMD_BP_STOP", "FAIR.SELECTOR.C=1:S=1:P=1", kOpenSamples + 6000)},  // disarm trigger
         };
 
         auto& ps = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>({

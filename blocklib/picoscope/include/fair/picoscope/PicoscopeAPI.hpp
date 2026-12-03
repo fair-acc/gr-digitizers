@@ -1,6 +1,8 @@
 #ifndef GR_DIGITIZERS_PICOSCOPEAPI_HPP
 #define GR_DIGITIZERS_PICOSCOPEAPI_HPP
 
+#include <algorithm>
+#include <cmath>
 #include <source_location>
 #include <thread>
 #include <utility>
@@ -95,25 +97,55 @@ struct TimeInterval {
 
 namespace detail {
 
-[[nodiscard]] constexpr TimeInterval convertSampleRateToTimeInterval(const float sampleRate) {
-    const double intervalSec = 1.0 / static_cast<double>(sampleRate);
-    double       factor      = 0.;
-    TimeUnits    unit;
+inline constexpr float kLogicLevelRangeVolts = 5.f; // ±, of the digital inputs' threshold
 
-    if (intervalSec < 0.000001) {
-        unit   = TimeUnits::ps;
-        factor = 1e12;
-    } else if (intervalSec < 0.001) {
-        unit   = TimeUnits::ns;
-        factor = 1e9;
-    } else if (intervalSec < 0.1) {
-        unit   = TimeUnits::us;
-        factor = 1e6;
-    } else {
-        unit   = TimeUnits::ms;
-        factor = 1e3;
+/// digital-port logic level in the driver's units: −32767 … 32767 for −5 V … +5 V
+[[nodiscard]] inline std::int16_t toLogicLevel(float volts) { return static_cast<std::int16_t>(std::lround(std::clamp(volts, -kLogicLevelRangeVolts, kLogicLevelRangeVolts) / kLogicLevelRangeVolts * 32767.f)); }
+
+/// a family's timebase table: sampling interval `2^n / fastClock` for `nFirst <= n < nLinear`, `(n - linearOffset) / linearClock` for `n >= nLinear`
+struct TimebaseLayout {
+    double        fastClock;    // Hz
+    std::uint32_t nFirst;       // smallest valid timebase
+    std::uint32_t nLinear;      // first timebase of the linear part
+    double        linearClock;  // Hz
+    std::int64_t  linearOffset; // interval(n) = (n - linearOffset) / linearClock
+};
+
+[[nodiscard]] constexpr double timebaseInterval(const TimebaseLayout& layout, std::uint32_t n) { return n < layout.nLinear ? static_cast<double>(1ULL << n) / layout.fastClock : static_cast<double>(static_cast<std::int64_t>(n) - layout.linearOffset) / layout.linearClock; }
+
+/// the valid timebase whose sampling interval is nearest to `1 / desiredFreq` (the fastest one for a non-positive rate), with its actual frequency
+[[nodiscard]] constexpr TimebaseResult nearestTimebase(const TimebaseLayout& layout, float desiredFreq) {
+    constexpr double kMaxTimebase = static_cast<double>(std::numeric_limits<std::uint32_t>::max()); // the driver's 32-bit timebase
+    if (!(desiredFreq > 0.f)) {
+        return {layout.nFirst, static_cast<float>(1.0 / timebaseInterval(layout, layout.nFirst))};
     }
-    return {unit, static_cast<std::uint32_t>(factor / static_cast<double>(sampleRate))};
+    const double  desiredInterval = 1.0 / static_cast<double>(desiredFreq);
+    const double  linearN         = std::clamp(desiredInterval * layout.linearClock + static_cast<double>(layout.linearOffset) + 0.5, static_cast<double>(layout.nLinear), kMaxTimebase);
+    std::uint32_t best            = static_cast<std::uint32_t>(linearN); // rounded, in range
+    const auto    distance        = [&](std::uint32_t n) {
+        const double d = timebaseInterval(layout, n) - desiredInterval;
+        return d < 0.0 ? -d : d;
+    };
+    for (std::uint32_t n = layout.nFirst; n < layout.nLinear; ++n) {
+        if (distance(n) < distance(best)) {
+            best = n;
+        }
+    }
+    return {best, static_cast<float>(1.0 / timebaseInterval(layout, best))};
+}
+
+/// the sampling interval in the finest unit whose count fits the driver's `uint32_t`: streaming returns the actual interval in the
+/// requested unit, and in ps every family's sampling grid is exact (in ns the 4824A reports 12037.5 ns as 12037 ns: 40 ppm)
+[[nodiscard]] constexpr TimeInterval convertSampleRateToTimeInterval(const float sampleRate) {
+    constexpr double kMaxCount = static_cast<double>(std::numeric_limits<std::uint32_t>::max());
+    if (sampleRate > 0.f) {
+        for (const auto& [unit, factor] : {std::pair{TimeUnits::ps, 1e12}, std::pair{TimeUnits::ns, 1e9}, std::pair{TimeUnits::us, 1e6}, std::pair{TimeUnits::ms, 1e3}}) {
+            if (const double count = factor / static_cast<double>(sampleRate); count <= kMaxCount) {
+                return {unit, static_cast<std::uint32_t>(count)};
+            }
+        }
+    }
+    return {TimeUnits::ms, static_cast<std::uint32_t>(kMaxCount)}; // the slowest interval the driver can be asked for
 }
 
 [[nodiscard]] constexpr float convertTimeIntervalToSampleRate(const TimeInterval timeInterval) {
@@ -189,7 +221,7 @@ struct TriggerConfig {
     using TriggerSource = std::variant<std::monostate, ChannelName, uint>;
     TriggerSource    source{};
     TriggerDirection direction       = TriggerDirection::Rising;
-    int16_t          threshold       = 0U;
+    float            threshold       = 0.f; // V at the ADC (after the analog offset); for a digital source the logic level
     uint32_t         delay           = 0U;
     int16_t          auto_trigger_ms = 0u;
     bool             modified        = true;
@@ -236,7 +268,10 @@ class PicoscopeWrapper {
                     }
                     return std::unexpected(Error{ret});
                 }
-                if (complete == 1) { // update picoscope metainformation
+                if (complete == 1) {                                                                              // update picoscope metainformation
+                    if (const PICO_STATUS res = scope._instance.maximumValue(&scope._maxValue); res != PICO_OK) { // the trigger threshold needs it before any acquisition
+                        return std::unexpected(Error(res));
+                    }
                     std::array<int8_t, 50> string{};
                     int16_t                len;
                     if (const PICO_STATUS res = scope._instance.getUnitInfo(string.data(), static_cast<int16_t>(string.size()), &len, PICO_VARIANT_INFO); res == PICO_OK) {
@@ -318,7 +353,7 @@ class PicoscopeWrapper {
                     dataContext->handler.value()(std::span(acquisitionData).subspan(0, activeChannels), overflow);
                 }
             });
-            if (const PICO_STATUS res = scope._instance.getStreamingLatestValues(streamingReadyCallback, &valueContext); res != PICO_OK) {
+            if (const PICO_STATUS res = scope._instance.getStreamingLatestValues(streamingReadyCallback, &valueContext); res != PICO_OK && res != PICO_BUSY) { // busy: no data ready yet (a 4824A under load), polled again next time
                 return std::unexpected(Error(res));
             }
             return {};
@@ -344,6 +379,12 @@ class PicoscopeWrapper {
                 if (activeChannels == 0) { // early return if no channels are active
                     return std::unexpected{Error{"No channels configured"}};
                 }
+                if (auto result = scope.disableChannelsNotAcquired(); !result.has_value()) { // the device streams every enabled channel
+                    return result;
+                }
+                if (auto result = scope.disableTrigger(); !result.has_value()) { // the edges are found in software; an armed driver trigger keeps a PicoSDK thread spinning (4824A: one core at any rate)
+                    return result;
+                }
                 const std::size_t kBaseBuf = 16384;
                 const std::size_t mult     = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(static_cast<double>(freq) / 1e6)));
                 scope._data.resize(activeChannels * mult * kBaseBuf);
@@ -362,7 +403,7 @@ class PicoscopeWrapper {
                 }
                 if constexpr (TPSImpl::kNDigitalChannels > 0) {
                     if (enableDigital || std::holds_alternative<unsigned int>(scope._triggerConfig.source)) {
-                        const std::int16_t digitalThreshold = std::holds_alternative<unsigned int>(scope._triggerConfig.source) ? scope._triggerConfig.threshold : static_cast<std::int16_t>(1.5f / 5.0f * 32767.0f);
+                        const std::int16_t digitalThreshold = detail::toLogicLevel(std::holds_alternative<unsigned int>(scope._triggerConfig.source) ? scope._triggerConfig.threshold : 1.5f);
                         if (scope._verbose) {
                             std::println("enable digital ports with threshold of {}", digitalThreshold);
                         }
@@ -444,6 +485,7 @@ class PicoscopeWrapper {
         std::int16_t              ready              = false;
         std::function<void()>     callback;
         std::vector<std::int16_t> dataDigital{};
+        std::vector<std::int16_t> overRange{}; // over-range bits per completed capture
 
         explicit TriggeredAcquisitionContext(PicoscopeWrapper<TPSImpl>& wrapper, const float frequency, const std::uint32_t preSamples, const std::uint32_t postSamples, const std::uint32_t captureCount, std::function<void()> fn, const bool digitalEnabled) : scope{wrapper}, freq{frequency}, pre{preSamples}, post{postSamples}, nCaptures{captureCount}, enableDigital{digitalEnabled}, callback{std::move(fn)} {}
 
@@ -472,7 +514,6 @@ class PicoscopeWrapper {
             }
             if (ready || !scope._running) { // acquisition has terminated naturally or was requested to be ended
                 std::uint32_t noOfSamples = pre + post;
-                std::int16_t  overflow    = 0;
                 if (!scope._running) { // was requested to be closed -> abort running acquisition
                     if (scope._verbose) {
                         std::println("stopping active acquisition");
@@ -488,14 +529,15 @@ class PicoscopeWrapper {
                     return std::unexpected(Error(res));
                 }
                 if (!scope._running) {
-                    if (scope._verbose) {
-                        std::println("stopped active acquisition: {} captures completed, {} captures processed", nCapturesCompleted, nCapturesProcessed);
-                    }
-                    if (nCapturesCompleted == 0U) {
-                        return {};
-                    }
+                    gr::log::debug("PicoscopeAPI: stopped active acquisition: {} captures completed, {} captures processed", nCapturesCompleted, nCapturesProcessed);
                 }
-                if (const PICO_STATUS res = scope._instance.getValuesBulk(&noOfSamples, 0U, nCapturesCompleted - 1, 1U, TPSImpl::kRatioNone, &overflow); res != PICO_OK) {
+                if (nCapturesCompleted == 0U) { // stopped before the first capture completed: nothing to fetch, arm again once running
+                    started = false;
+                    ready   = false;
+                    return {};
+                }
+                overRange.resize(nCapturesCompleted); // `getValuesBulk` writes one word per capture
+                if (const PICO_STATUS res = scope._instance.getValuesBulk(&noOfSamples, 0U, nCapturesCompleted - 1, 1U, TPSImpl::kRatioNone, overRange.data()); res != PICO_OK) {
                     if (scope._verbose) {
                         std::println("Error: nCapturesCompleted: {}, nCapturesProcessed: {}, noOfSamples: {}, Error: {}: {}", nCapturesCompleted, nCapturesProcessed, noOfSamples, detail::statusToString(res), detail::statusToStringVerbose(res));
                     }
@@ -503,18 +545,20 @@ class PicoscopeWrapper {
                 };
                 constexpr std::size_t                          channels = TPSImpl::kNAnalogChannels + (TPSImpl::kNDigitalChannels > 0UZ ? 1UZ : 0UZ);
                 std::array<std::span<const int16_t>, channels> acquisitionData;
+                const std::size_t                              captureSize = pre + post;              // layout of `_data`, as registered in `start()`:
+                const std::size_t                              channelSize = captureSize * nCaptures; // [channel][capture][sample]
                 for (std::size_t i = 0UZ; i < nCapturesCompleted; i++) {
                     std::size_t j = 0;
                     for (auto& chan : scope._channelConfig | std::views::values) {
                         if (chan.enable) {
-                            acquisitionData[j] = std::span(scope._data).subspan(i * noOfSamples + j * (pre + post), pre + post);
+                            acquisitionData[j] = std::span(scope._data).subspan(j * channelSize + i * captureSize, noOfSamples);
                             ++j;
                         }
                     }
                     if constexpr (TPSImpl::kNDigitalChannels > 0) {
                         if (enableDigital) {
-                            const auto lowerBits  = std::span{scope._data}.subspan(j * (pre + post), noOfSamples);
-                            const auto higherBits = std::span{scope._data}.subspan((j + 1) * (pre + post), noOfSamples);
+                            const auto lowerBits  = std::span{scope._data}.subspan(j * channelSize + i * captureSize, noOfSamples);
+                            const auto higherBits = std::span{scope._data}.subspan((j + 1) * channelSize + i * captureSize, noOfSamples);
                             dataDigital.clear();
                             dataDigital.resize(noOfSamples);
                             for (std::size_t k = 0; k < dataDigital.size(); k++) {
@@ -525,7 +569,7 @@ class PicoscopeWrapper {
                         }
                     }
                     if (dataHandler) {
-                        dataHandler.value()(std::span(acquisitionData).subspan(0, j), overflow);
+                        dataHandler.value()(std::span(acquisitionData).subspan(0, j), overRange[i]);
                     }
                 }
                 started            = false; // getValuesBulk automatically stops any acquisition that would still be in progress
@@ -561,6 +605,9 @@ class PicoscopeWrapper {
                     if (activeChannels == 0) {               // early return if no channels are active
                         return std::unexpected{Error{"No channels configured"}};
                     }
+                    if (auto result = scope.disableChannelsNotAcquired(); !result.has_value()) { // the enabled channels share a capture's memory
+                        return result;
+                    }
                     int32_t maxSamples = 0;
                     if (const auto status = scope._instance.memorySegments(nCaptures, &maxSamples); status != PICO_OK) {
                         return std::unexpected(Error(status));
@@ -569,9 +616,11 @@ class PicoscopeWrapper {
                         return std::unexpected(Error(status));
                     }
                     // initialise data buffers to copy to
-                    const std::size_t subsegmentSize = pre + post;
-                    if (subsegmentSize > static_cast<std::size_t>(maxSamples)) {
-                        return std::unexpected{Error{std::format("configured acquisition size(pre+post={}) does not fit into the available memory ({}) for {} captures", subsegmentSize, maxSamples, nCaptures)}};
+                    const std::size_t subsegmentSize       = pre + post;
+                    const auto        analogChannels       = std::max(1UZ, static_cast<std::size_t>(std::ranges::count_if(scope._channelConfig, [](const auto& ch) { return ch.second.enable; }))); // none: digital ports only
+                    const std::size_t maxSamplesPerChannel = static_cast<std::size_t>(maxSamples) / analogChannels;                                                                                 // a segment's memory is shared by the enabled channels (4824A: exactly; digital ports unverified)
+                    if (subsegmentSize > maxSamplesPerChannel) {
+                        return std::unexpected{Error{std::format("configured acquisition size (pre+post={}) does not fit into the memory per channel ({} = {} / {} enabled channels) for {} captures", subsegmentSize, maxSamplesPerChannel, maxSamples, analogChannels, nCaptures)}};
                     }
                     const std::size_t segmentSize = subsegmentSize * nCaptures;
                     scope._data.resize(segmentSize * activeChannels);
@@ -591,7 +640,7 @@ class PicoscopeWrapper {
                     }
                     if constexpr (TPSImpl::kNDigitalChannels > 0) {
                         if (enableDigital || std::holds_alternative<unsigned int>(scope._triggerConfig.source)) {
-                            const std::int16_t digitalThreshold = std::holds_alternative<unsigned int>(scope._triggerConfig.source) ? scope._triggerConfig.threshold : static_cast<std::int16_t>(1.5f / 5.0f * 32767.0f);
+                            const std::int16_t digitalThreshold = detail::toLogicLevel(std::holds_alternative<unsigned int>(scope._triggerConfig.source) ? scope._triggerConfig.threshold : 1.5f);
                             if (scope._verbose) {
                                 std::println("enable digital ports with threshold of {}", digitalThreshold);
                             }
@@ -605,9 +654,11 @@ class PicoscopeWrapper {
                         }
                         if (enableDigital) {
                             for (std::size_t i = 0; i < 2; i++) {
-                                auto bufferStart = scope._data.data() + j * segmentSize;
-                                if (const PICO_STATUS res = scope._instance.setDataBuffer(static_cast<typename TPSImpl::ChannelType>(TPSImpl::kDigiPort0 + i), bufferStart, static_cast<int32_t>(segmentSize), TPSImpl::kRatioNone); res != PICO_OK) {
-                                    return std::unexpected(Error(res));
+                                for (std::uint32_t segment = 0; segment < nCaptures; segment++) {
+                                    auto bufferStart = scope._data.data() + j * segmentSize + segment * subsegmentSize;
+                                    if (const PICO_STATUS res = scope._instance.setDataBuffer(static_cast<typename TPSImpl::ChannelType>(TPSImpl::kDigiPort0 + i), bufferStart, static_cast<int32_t>(subsegmentSize), segment, TPSImpl::kRatioNone); res != PICO_OK) {
+                                        return std::unexpected(Error(res));
+                                    }
                                 }
                                 j++;
                             }
@@ -669,7 +720,6 @@ class PicoscopeWrapper {
     using ContextVariant = std::variant<std::monostate, StreamingAcquisitionContext, TriggeredAcquisitionContext>;
     std::string          _serial;
     bool                 _verbose = false;
-    OpeningContext       _openingContext{};
     ContextVariant       _activeContext{std::monostate{}};
     TPSImpl              _instance; // mainly stores the handle
     std::vector<int16_t> _data;     // data buffer used by the picoscope to store acquisition data
@@ -681,8 +731,8 @@ class PicoscopeWrapper {
     bool              _restartAcquisition = false;
     bool              _running            = true;
 
-    std::size_t                           _maxErrors   = 3;                              // maximum number of retries before resetting the scope completely
-    std::chrono::milliseconds             _retryPeriod = std::chrono::milliseconds(500); // how long to wait between retries
+    static constexpr std::size_t          kMaxErrors   = 3UZ;                            // retries before `poll()` gives up
+    static constexpr auto                 kRetryPeriod = std::chrono::milliseconds(500); // the wait between retries
     std::size_t                           _errorCount  = 0;                              // store the performed retries in case of function failures
     std::chrono::steady_clock::time_point _lastTry;                                      // saves the timestamp of the last failed attempt.
     std::optional<Error>                  _lastError{};                                  // stores the last error when talking to the driver
@@ -690,6 +740,8 @@ class PicoscopeWrapper {
     std::int16_t _maxValue = std::numeric_limits<std::int16_t>::max();
 
     DeviceInformation _info;
+
+    OpeningContext _openingContext{}; // declared last: its constructor polls the driver through `_instance` and may fill `_info`
 
     std::expected<void, Error> setChannel(const std::size_t id, ChannelConfig config) {
         if (!_openingContext.ready() || std::holds_alternative<std::monostate>(_activeContext)) {
@@ -705,8 +757,10 @@ class PicoscopeWrapper {
         }
         typename TPSImpl::RangeType rng = toRangeEnum(config.range).value();
         if (const PICO_STATUS status = _instance.setChannel(chan, config.enable, coupling.value(), rng, config.offset); status != PICO_OK) {
-            std::print("error setting channel: {}, {}, {}: {}", magic_enum::enum_name(TPSImpl::kOutputs[id].first), magic_enum::enum_name(config.range), detail::statusToString(status), detail::statusToStringVerbose(status));
-            return std::unexpected(Error{status});
+            if (!config.enable && status == PICO_INVALID_CHANNEL) {
+                return {}; // a smaller model of the family lacks the channel
+            }
+            return std::unexpected(Error(std::format("setting channel {} to {}: {}: {}", magic_enum::enum_name(TPSImpl::kOutputs[id].first), magic_enum::enum_name(config.range), detail::statusToString(status), detail::statusToStringVerbose(status))));
         }
         return {};
     }
@@ -724,7 +778,10 @@ class PicoscopeWrapper {
             if (!direction) {
                 return std::unexpected(direction.error());
             }
-            if (const PICO_STATUS res = _instance.setSimpleTrigger(true, chan.value(), config.threshold, direction.value(), config.delay, config.auto_trigger_ms); res != PICO_OK) {
+            const auto  sourceIdx = static_cast<std::size_t>(std::get<ChannelName>(config.source));
+            const float range     = sourceIdx < TPSImpl::kNAnalogChannels ? toAnalogChannelRangeValue(_channelConfig[sourceIdx].second.range) : 5.f; // EXTERNAL/AUX: ±5 V
+            const auto  counts    = static_cast<std::int16_t>(std::lround(std::clamp(config.threshold / range, -1.f, 1.f) * static_cast<float>(_maxValue)));
+            if (const PICO_STATUS res = _instance.setSimpleTrigger(true, chan.value(), counts, direction.value(), config.delay, config.auto_trigger_ms); res != PICO_OK) {
                 return std::unexpected(Error{res});
             }
             if (_verbose) {
@@ -761,10 +818,24 @@ class PicoscopeWrapper {
                 return std::unexpected(Error{"Picoscope model does not support digital triggers"});
             }
         }
-        // disable all triggers
         if (_verbose) {
             std::println("clearing all triggers");
         }
+        return disableTrigger();
+    }
+
+    std::expected<void, Error> disableChannelsNotAcquired() { // the device powers up with every channel enabled; a channel left at its default configuration is never set
+        for (const auto& [id, chan] : std::views::zip(std::views::iota(0UZ), _channelConfig | std::views::values)) {
+            if (!chan.enable) {
+                if (auto result = setChannel(id, chan); !result.has_value()) {
+                    return result;
+                }
+            }
+        }
+        return {};
+    }
+
+    std::expected<void, Error> disableTrigger() {
         const auto direction = _instance.convertToThresholdDirection(TriggerDirection::Rising);
         if (!direction) {
             return std::unexpected(direction.error());
@@ -816,14 +887,17 @@ public:
         if (_verbose) {
             std::println("error occurred({}): {}:{}", _errorCount, _lastError->getError(), _lastError->getDescription());
         }
-        return {}; // only report errors after the retries have been used up.
+        return std::unexpected(error); // every failure reaches the caller; `poll()` retries after `kRetryPeriod` until `retriesExhausted()`
     }
 
+    /// `poll()` has given up: the last error repeats until the wrapper is replaced
+    [[nodiscard]] bool retriesExhausted() const { return _errorCount > kMaxErrors; }
+
     std::expected<void, Error> poll(const HandlerT& fn = std::nullopt) {
-        if (_errorCount > _maxErrors) {
+        if (_errorCount > kMaxErrors) {
             return std::unexpected(_lastError.value_or(Error("unknown error")));
         }
-        if (_lastTry + _retryPeriod > std::chrono::steady_clock::now()) {
+        if (_lastTry + kRetryPeriod > std::chrono::steady_clock::now()) {
             return {}; // wait for some time before retrying operation
         }
         if (auto result = _openingContext.poll(); !result.has_value()) {
@@ -885,6 +959,22 @@ public:
 
     const DeviceInformation& getDeviceInfo() { return _info; }
 
+    /// the device's maximum ADC count (full scale), read when an acquisition starts
+    [[nodiscard]] std::int16_t maxValue() const { return _maxValue; }
+
+    /// the sampling rate the driver uses for the running acquisition; 0 until it started
+    [[nodiscard]] float actualSampleRate() const {
+        return std::visit(
+            [](const auto& context) {
+                if constexpr (requires { context.actualFreq; }) {
+                    return context.actualFreq;
+                } else {
+                    return 0.f;
+                }
+            },
+            _activeContext);
+    }
+
     [[nodiscard]] const std::optional<Error>& getLastError() const { return _lastError; };
 
     bool ready() { return _openingContext.ready(); }
@@ -937,6 +1027,7 @@ public:
     [[nodiscard]] virtual const std::optional<Error>& getLastError() const                                                                                                                                = 0;
     virtual bool                                      ready()                                                                                                                                             = 0;
     virtual const DeviceInformation&                  getDeviceInfo()                                                                                                                                     = 0;
+    [[nodiscard]] virtual std::int16_t                maxValue() const                                                                                                                                    = 0;
     virtual void                                      startStreamingAcquisition(float freq, bool enableDigital)                                                                                           = 0;
     virtual void                                      startTriggeredAcquisition(float freq, std::size_t pre, std::size_t post, std::size_t nCaptures, std::function<void()> callback, bool enableDigital) = 0;
     virtual void                                      stopAcquisition()                                                                                                                                   = 0;
@@ -956,6 +1047,7 @@ public:
     [[nodiscard]] const std::optional<Error>& getLastError() const override { return instance.getLastError(); };
     bool                                      ready() override { return instance.ready(); };
     const DeviceInformation&                  getDeviceInfo() override { return instance.getDeviceInfo(); }
+    [[nodiscard]] std::int16_t                maxValue() const override { return instance.maxValue(); }
     void                                      startStreamingAcquisition(float freq, bool enableDigital) override { instance.startStreamingAcquisition(freq, enableDigital); }
     void                                      startTriggeredAcquisition(float freq, std::size_t pre, std::size_t post, std::size_t nCaptures, const std::function<void()> callback, bool enableDigital) override { instance.startTriggeredAcquisition(freq, pre, post, nCaptures, callback, enableDigital); }
     void                                      stopAcquisition() override { instance.stopAcquisition(); };

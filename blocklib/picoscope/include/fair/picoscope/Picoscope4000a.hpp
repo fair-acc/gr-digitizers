@@ -73,31 +73,10 @@ struct Picoscope4000a {
 
     static constexpr RatioModeType kRatioNone{PS4000A_RATIO_MODE_NONE};
 
-    [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(float desiredFreq) {
-        // https://www.picotech.com/download/manuals/picoscope-4000-series-a-api-programmers-guide.pdf, page 24
-        // For picoscope PicoScope 4824 and 4000A Series
-        // -----------------------------------------------------------------------------
-        // | Timebase (n)| Sampling Interval (tS)          | Sampling Frequency (fS)   |
-        // |             | tS = 12.5 ns × (n+1)            | fS = 80 MHz / (n+1)       |
-        // |-------------|---------------------------------|---------------------------|
-        // |      0      | 12.5 ns                         | 80 MHz                    |
-        // |      1      | 25 ns                           | 40 MHz                    |
-        // |      2      | 37.5 ns                         | 26.67 MHz                 |
-        // |      3      | 50 ns                           | 20 MHz                    |
-        // |      4      | 62.5 ns                         | 16 MHz                    |
-        // |     ...     | ...                             | ...                       |
-        // |  2^32 - 1   | ~54 s                           | ~18.6 mHz                 |
-        // -----------------------------------------------------------------------------
-        // Notes: The max sampling rate depends on enabled channels and ADC resolution.
-        //        In streaming mode, USB speed may limit the max rate.
+    // picoscope-4000-series-a-api-programmers-guide.pdf, p. 24: tS = (n + 1) / 80 MHz; the maximum rate depends on the enabled channels
+    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClock = 80e6, .nFirst = 0U, .nLinear = 0U, .linearClock = 80e6, .linearOffset = -1};
 
-        if (desiredFreq <= 0.f || desiredFreq >= 80'000'000.f) {
-            return TimebaseResult{0, 80'000'000.f};
-        }
-        const auto  timebase   = static_cast<uint32_t>((80'000'000.f / desiredFreq) - 1.f); // n = (80 MHz / f_S) - 1
-        const float actualFreq = 80'000'000.f / static_cast<float>(timebase + 1);
-        return TimebaseResult{timebase, actualFreq};
-    }
+    [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 
     static constexpr std::expected<CouplingType, Error> convertToCoupling(Coupling coupling) {
         if (coupling == Coupling::AC) {

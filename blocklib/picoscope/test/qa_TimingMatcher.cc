@@ -78,6 +78,7 @@ const boost::ut::suite<"TimingMatchers"> TimingMatcherTests = [] {
 
         expect(eq(triggerSampleIndices.size(), result.processedTags));
         expect(eq(240UZ, result.processedSamples));
+        expect(eq(triggerSampleIndices.size(), result.processedEdges));
 
         // Keep property_maps alive for the lifetime of the expected Tags
         std::vector<gr::property_map> expectedMaps{
@@ -343,6 +344,21 @@ const boost::ut::suite<"TimingMatchers"> TimingMatcherTests = [] {
         expectRangesEquals(expectedTags, result.tags);
     };
 
+    "an edge on the publish boundary is reported consumed only if matched"_test = [&] {
+        const std::uint64_t           acqTimestamp = 123'456'789;
+        TimingMatcher                 matched{.timeout = 10us, .sampleRate = 1e6f}; // 10 samples: the deadline is at 95 of 105
+        std::vector<gr::property_map> tags{generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true)};
+        auto                          result = matched.match(tags, std::vector<std::size_t>{100UZ}, 105UZ, std::chrono::nanoseconds(acqTimestamp));
+        expect(eq(100UZ, result.processedSamples)) << "published up to the matched edge";
+        expect(eq(1UZ, result.processedEdges)) << "the matched edge is consumed although it stays unpublished";
+
+        TimingMatcher unmatched{.timeout = 10us, .sampleRate = 1e6f};
+        auto          pending = unmatched.match({}, std::vector<std::size_t>{95UZ}, 105UZ, std::chrono::nanoseconds(acqTimestamp));
+        expect(eq(95UZ, pending.processedSamples)) << "published up to the deadline, which the edge is on";
+        expect(eq(0UZ, pending.processedEdges)) << "the edge is not consumed: presented again, at index 0";
+        expect(pending.tags.empty());
+    };
+
     "futurePulses"_test = [&] {
         unsigned long                 acqTimestamp = 123456789;
         std::vector<gr::property_map> tags{
@@ -357,6 +373,7 @@ const boost::ut::suite<"TimingMatchers"> TimingMatcherTests = [] {
 
         expect(eq(3UZ, result.processedTags));
         expect(eq(1991UZ, result.processedSamples));
+        expect(eq(4UZ, result.processedEdges)) << "three matched, one UNKNOWN_EVENT; the edge at 2000 is too recent";
 
         std::vector<gr::property_map> expectedMaps{
             generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
@@ -709,6 +726,58 @@ const boost::ut::suite<"TimingMatchers"> TimingMatcherTests = [] {
         expect(eq(70UZ, result.tags[2].index));
         expect(eq(110UZ, result.tags[3].index));
         expect(std::ranges::any_of(result.messages, [](const auto& m) { return m.contains("Dropping unordered tag"); }));
+    };
+};
+gr::property_map timingTag(std::string name, std::uint64_t wrTime, bool hwTrigger, std::uint64_t localTime) {
+    return gr::property_map{
+        {gr::tag::kTriggerName, std::move(name)},
+        {gr::tag::kTriggerTime, wrTime},
+        {gr::tag::kTriggerOffset, 0.0f},
+        {gr::tag::kTriggerMetaInfo, gr::property_map{{gr::tag::kLocalTime, localTime}, {"HW-TRIGGER", hwTrigger}}},
+    };
+}
+
+std::string namesAndIndices(const timingmatcher::MatcherResult& result) {
+    std::string out;
+    for (const auto& tag : result.tags) {
+        out += std::format("{}@{} ", tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{"?"}), tag.index);
+    }
+    return out;
+}
+
+const boost::ut::suite<"TimingMatcher defects"> TimingMatcherDefectTests = [] {
+    using namespace boost::ut;
+    using timingmatcher::TimingMatcher;
+    constexpr std::uint64_t kAcq = 1'000'000'000; // local acquisition time of sample 0 (ns)
+
+    "an event announced without hardware edge is placed at once after a matched edge, not after the timeout"_test = [&] {
+        // SOFT arrived 1 µs before the end of the chunk, well within the 10 ms timeout, and says it has no edge
+        const std::vector              tags{timingTag("EDGE", kAcq + 10'000, true, kAcq + 10'000), timingTag("SOFT", kAcq + 20'000, false, kAcq + 199'000)};
+        const std::vector<std::size_t> edges{10};
+        TimingMatcher                  matcher{.timeout = 10ms, .sampleRate = 1e6f};
+        const auto                     result = matcher.match(tags, edges, 200UZ, std::chrono::nanoseconds(kAcq));
+        expect(eq(namesAndIndices(result), "EDGE@10 SOFT@20 "s));
+        expect(eq(result.processedTags, 2UZ));
+    };
+
+    "an event without edge, 2 s after a matched edge at 80 MS/s, lands within one sample"_test = [&] {
+        constexpr std::uint64_t        kDelta = 2'000'000'037; // 2 s + 37 ns → 160 000 002.96 samples of 12.5 ns
+        const std::vector              tags{timingTag("EDGE", kAcq, true, kAcq), timingTag("LATER", kAcq + kDelta, false, kAcq + kDelta)};
+        const std::vector<std::size_t> edges{0};
+        TimingMatcher                  matcher{.timeout = 10ms, .sampleRate = 80e6f};
+        const auto                     result = matcher.match(tags, edges, 200'000'000UZ, std::chrono::nanoseconds(kAcq));
+        expect(eq(result.tags.size(), 2UZ) >> fatal) << namesAndIndices(result);
+        expect(eq(result.tags[1].index, 160'000'002UZ)) << "floor(2.000000037 s · 80 MHz)";
+    };
+
+    "a pending event without edge survives an outdated tag dropped before the next edge"_test = [&] {
+        // A: no edge, nothing matched yet → pending; B: outdated → dropped; C: matched to edge 100 → A is placed relative to C
+        const std::vector              tags{timingTag("A", kAcq + 50'000, false, kAcq + 50'000), timingTag("B", kAcq - 1'000'000, true, kAcq - 1'000'000), timingTag("C", kAcq + 100'000, true, kAcq + 100'000)};
+        const std::vector<std::size_t> edges{100};
+        TimingMatcher                  matcher{.timeout = 10us, .sampleRate = 1e6f};
+        const auto                     result = matcher.match(tags, edges, 200UZ, std::chrono::nanoseconds(kAcq));
+        expect(eq(namesAndIndices(result), "A@50 C@100 "s)) << std::format("{}", result.messages);
+        expect(eq(result.processedTags, 3UZ));
     };
 };
 } // namespace fair::picoscope::test
