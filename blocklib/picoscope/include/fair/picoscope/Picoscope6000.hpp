@@ -39,7 +39,7 @@ struct Picoscope6000 {
 
     static constexpr RatioModeType kRatioNone{PS6000_RATIO_MODE_NONE};
 
-    static constexpr std::array<std::pair<ChannelName, ChannelType>, 8> kOutputs{{
+    static constexpr std::array<std::pair<ChannelName, ChannelType>, 6> kOutputs{{
         {ChannelName::A, PS6000_CHANNEL_A},
         {ChannelName::B, PS6000_CHANNEL_B},
         {ChannelName::C, PS6000_CHANNEL_C},
@@ -75,45 +75,10 @@ struct Picoscope6000 {
         return PS6000_MAX_TIME_UNITS;
     }
 
-    [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) {
-        // https://www.picotech.com/download/manuals/picoscope-6000-series-programmers-guide.pdf, page 24
-        // For PicoScope 6000 Series:
-        // -------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)          | Sampling Frequency (fS)                      |
-        // |-------------:|---------------------------------|----------------------------------------------|
-        // |           0  | 2^0 / 5 GHz = 200 ps            | 5 GHz                                        |
-        // |           1  | 2^1 / 5 GHz = 400 ps            | 2.5 GHz                                      |
-        // |           2  | 2^2 / 5 GHz = 800 ps            | 1.25 GHz                                     |
-        // |           3  | 2^3 / 5 GHz = 1.6 ns            | 625 MHz                                      |
-        // |           4  | 2^4 / 5 GHz = 3.2 ns            | 312.5 MHz                                    |
-        // |-------------:|---------------------------------|----------------------------------------------|
-        // | For timebase ≥ 5: tS = (n - 4) / 156.25e6      | fS = 156.25e6 / (n - 4)                      |
-        // |           5  | (5 - 4) / 156.25e6 = 6.4 ns     | ~156.25e6                                    |
-        // |   2^32 - 1   | (2^32 - 1 - 4)/156.25e6 ~ 6.87s | ~0.15 Hz                                     |
-        // -------------------------------------------------------------------------------------------------
-        //
-        // Notes:
-        // 1. The maximum possible sampling rate may depend on the number of enabled channels and on the sampling mode: please refer to the data sheet for details.
-        // 2. In streaming mode, the speed of the USB port may affect the rate of data transfer.
-        //
+    // picoscope-6000-series-programmers-guide.pdf, p. 24: tS = 2^n / 5 GHz for n < 5, (n - 4) / 156.25 MHz from n = 5
+    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClock = 5e9, .nFirst = 0U, .nLinear = 5U, .linearClock = 156.25e6, .linearOffset = 4};
 
-        // If out of range (<= 0 or > 5 GHz), default to maximum sampling (timebase=0).
-        if (desiredFreq <= 0.f || desiredFreq >= 5.0e9f) {
-            return TimebaseResult{0, 5.0e9f}; // timebase = 0 → 200 ps → 5 GHz
-        } else if (desiredFreq >= 2.5e9f) {
-            return TimebaseResult{1, 2.5e9f}; // timebase = 1 → 400 ps → 2.5 GHz
-        } else if (desiredFreq >= 1.25e9f) {
-            return TimebaseResult{2, 1.25e9f}; // timebase = 2 → 800 ps → 1.25 GHz
-        } else if (desiredFreq >= 625.0e6f) {
-            return TimebaseResult{3, 625.0e6f}; // timebase = 3 → 1.6 ns → 625 MHz
-        } else if (desiredFreq >= 312.5e6f) {
-            return TimebaseResult{4, 312.5e6f}; // timebase = 4 → 3.2 ns → 312.5 MHz
-        } else {
-            const auto  timebase   = static_cast<std::uint32_t>((156.25e6f / desiredFreq) + 4.0f); // n  = (156.25e6 / desiredFreq) + 4
-            const float actualFreq = 156.25e6f / (static_cast<float>(timebase) - 4.0f);
-            return TimebaseResult{timebase, actualFreq};
-        }
-    }
+    [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 
     static constexpr std::expected<CouplingType, Error> convertToCoupling(Coupling coupling) {
         if (coupling == Coupling::AC) {

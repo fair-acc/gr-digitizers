@@ -1,5 +1,6 @@
 #ifndef GR_DIGITIZERS_TIMINGMATCHER_HPP
 #define GR_DIGITIZERS_TIMINGMATCHER_HPP
+#include <cmath>
 #include <deque>
 #include <string_view>
 
@@ -12,9 +13,10 @@ using namespace std::chrono_literals;
 struct MatcherResult {
     std::size_t                  processedTags    = 0;
     std::size_t                  processedSamples = 0;
-    std::deque<gr::property_map> tagMaps{};  // owns property_map data; tags reference these (deque doesn't reallocate)
-    std::vector<gr::Tag>         tags{};     // Tags reference maps in tagMaps
-    std::vector<std::string>     messages{}; // diagnostic or error messages
+    std::size_t                  processedEdges   = 0; // the leading trigger edges consumed (matched or published as UNKNOWN_EVENT); the caller presents the others again
+    std::deque<gr::property_map> tagMaps{};            // owns property_map data; tags reference these (deque doesn't reallocate)
+    std::vector<gr::Tag>         tags{};               // Tags reference maps in tagMaps
+    std::vector<std::string>     messages{};           // diagnostic or error messages
 
     MatcherResult()                                = default;
     MatcherResult(const MatcherResult&)            = delete;
@@ -44,7 +46,7 @@ struct TimingMatcher {
     std::chrono::nanoseconds timeout;
     float                    sampleRate = 1000.f;
 
-    std::optional<std::pair<std::ptrdiff_t, std::uint64_t>> _lastMatchedTag; // last successfully matched tag: idx relative to the next unprocessed chunk -> time in ns
+    std::optional<std::pair<std::ptrdiff_t, std::uint64_t>> _lastMatchedTag{}; // last successfully matched tag: idx relative to the next unprocessed chunk -> time in ns
 
     /***
      * verifies that a timing tag contains all the required fields with correct types, so we do not have to have checks everywhere in the matcher code
@@ -89,21 +91,20 @@ struct TimingMatcher {
         if (!_lastMatchedTag.has_value()) {
             return std::nullopt;
         }
-        float      Ts               = 1e9f / sampleRate;
         const auto maybeTriggerTime = currentTag.get_if<std::uint64_t>(gr::tag::kTriggerTime);
         const auto maybeTagOffset   = currentTag.get_if<float>(gr::tag::kTriggerOffset);
         assert(maybeTriggerTime && maybeTagOffset);
         if (!maybeTriggerTime || !maybeTagOffset) {
             return std::nullopt;
         }
-        const auto currentTagWRTime = std::chrono::nanoseconds(*maybeTriggerTime);
-        const auto currentTagOffset = std::chrono::round<std::chrono::nanoseconds>(std::chrono::duration<double>(*maybeTagOffset));
-        auto [lastIdx, lastTime]    = *_lastMatchedTag;
-        auto deltaTime              = currentTagWRTime + currentTagOffset - std::chrono::nanoseconds(lastTime);
-        auto delta                  = static_cast<float>(deltaTime.count()) / Ts;
-        auto deltaIdx               = static_cast<long>(std::floor(delta));
-        auto deltaOffset            = (delta - static_cast<float>(deltaIdx)) / sampleRate;
-        long idx                    = lastIdx + deltaIdx;
+        const auto currentTagWRTime      = std::chrono::nanoseconds(*maybeTriggerTime);
+        const auto currentTagOffset      = std::chrono::round<std::chrono::nanoseconds>(std::chrono::duration<double>(*maybeTagOffset));
+        auto [lastIdx, lastTime]         = *_lastMatchedTag;
+        const auto           deltaTime   = currentTagWRTime + currentTagOffset - std::chrono::nanoseconds(lastTime);
+        const double         delta       = static_cast<double>(deltaTime.count()) * static_cast<double>(sampleRate) / 1e9; // in samples; multiplied first, so whole-sample cases stay exact, and a gap of hours at 80 MS/s stays within one sample
+        const auto           deltaIdx    = static_cast<std::ptrdiff_t>(std::floor(delta));
+        const auto           deltaOffset = static_cast<float>((delta - static_cast<double>(deltaIdx)) / static_cast<double>(sampleRate));
+        const std::ptrdiff_t idx         = lastIdx + deltaIdx;
         if (idx < 0) { // tag was before the current chunk of data
             return std::nullopt;
         };
@@ -116,27 +117,24 @@ struct TimingMatcher {
     std::pair<std::size_t, std::size_t> getOffsetAdjustedTagAndStore(MatcherResult& result, std::size_t currentFlankIndex, std::chrono::nanoseconds currentTagOffset, const gr::property_map& tagMap) {
         std::size_t mapIdx = result.tagMaps.size();
         result.tagMaps.push_back(tagMap);
-        const float deltaT    = static_cast<float>(currentTagOffset.count()) * (sampleRate / 1e9f);
-        auto        offsetIdx = static_cast<long>(deltaT);
-        float       offset    = deltaT - static_cast<float>(offsetIdx);
-        if (offset < 0.0f) {
-            --offsetIdx;
-            offset += 1.0f;
-        }
-        long idx = static_cast<long>(currentFlankIndex) + offsetIdx; // Compute in signed domain first
-        result.tagMaps.back().insert_or_assign(gr::tag::kTriggerOffset, offset / sampleRate);
+        const double deltaT    = static_cast<double>(currentTagOffset.count()) * static_cast<double>(sampleRate) / 1e9; // multiplied first: whole-sample offsets stay exact
+        const auto   offsetIdx = static_cast<std::ptrdiff_t>(std::floor(deltaT));
+        const double offset    = deltaT - static_cast<double>(offsetIdx);
+        const auto   idx       = static_cast<std::ptrdiff_t>(currentFlankIndex) + offsetIdx;
+        result.tagMaps.back().insert_or_assign(gr::tag::kTriggerOffset, static_cast<float>(offset / static_cast<double>(sampleRate)));
         return std::make_pair(static_cast<std::size_t>(idx), mapIdx);
     }
 
     MatcherResult match(const std::span<const gr::property_map> tags, const std::span<const std::size_t>& triggerSampleIndices, const std::size_t nSamples, const std::chrono::nanoseconds localAcqTime) {
-        MatcherResult     result;
-        std::size_t       triggerIndex    = 0;
-        std::size_t       unmatchedEvents = 0; // number of events that have to be adjusted based on the next trigger that is found
-        float             Ts              = 1e9f / sampleRate;
-        const auto        maxDelaySamples = static_cast<std::size_t>(static_cast<float>(std::chrono::nanoseconds(timeout).count()) * 1e-9f * sampleRate);
-        const std::size_t safeSamples     = nSamples > maxDelaySamples ? nSamples - maxDelaySamples : 0;
-        result.processedSamples           = safeSamples; // consume at least all samples up to the deadline
-        auto pushTagOrdered               = [&](gr::Tag&& tag, std::string_view source) {
+        MatcherResult            result;
+        std::size_t              triggerIndex = 0;
+        std::size_t              nextTag      = 0; // tags before it are consumed or pending
+        std::vector<std::size_t> pendingTags;      // events without an edge while no edge was matched yet: placed relative to the next matched edge
+        const auto               timeOfSample    = [&](std::size_t index) { return localAcqTime + std::chrono::nanoseconds(std::llround(static_cast<double>(index) * 1e9 / static_cast<double>(sampleRate))); };
+        const auto               maxDelaySamples = static_cast<std::size_t>(static_cast<double>(timeout.count()) * 1e-9 * static_cast<double>(sampleRate));
+        const std::size_t        safeSamples     = nSamples > maxDelaySamples ? nSamples - maxDelaySamples : 0;
+        result.processedSamples                  = safeSamples; // consume at least all samples up to the deadline
+        auto pushTagOrdered                      = [&](gr::Tag&& tag, std::string_view source) {
             if (!result.tags.empty() && result.tags.back().index > tag.index) {
                 result.messages.emplace_back(std::format("Dropping unordered tag (source={}, newIndex={}, lastIndex={})", source, tag.index, result.tags.back().index));
                 return false;
@@ -144,10 +142,10 @@ struct TimingMatcher {
             result.tags.push_back(std::move(tag));
             return true;
         };
-        while (result.processedTags + unmatchedEvents < tags.size() || triggerIndex < triggerSampleIndices.size()) { // keep processing as long as there is either unprocessed pulses or hw edges
-            if (result.processedTags + unmatchedEvents >= tags.size()) {                                             // all event tags processed, checking for potential hw edges
+        while (nextTag < tags.size() || triggerIndex < triggerSampleIndices.size()) { // keep processing as long as there is either unprocessed pulses or hw edges
+            if (nextTag >= tags.size()) {                                             // all event tags processed, checking for potential hw edges
                 const auto currentFlankIndex = triggerSampleIndices[triggerIndex];
-                const auto currentFlankTime  = localAcqTime + std::chrono::nanoseconds(static_cast<unsigned long>(Ts * static_cast<float>(currentFlankIndex)));
+                const auto currentFlankTime  = timeOfSample(currentFlankIndex);
                 if (currentFlankIndex < safeSamples) {
                     // unmatched hw edge found and deadline for tag to arrive has passed -> publish UNKNOWN_EVENT // evtX
                     if (!result.tags.empty() && result.tags.back().index > currentFlankIndex) {
@@ -163,86 +161,75 @@ struct TimingMatcher {
                     break; // hw-edge is too recent -> stop processing and check in the next invocation if we have a matching event tag
                 }
             }
-            const std::size_t       tagIndex   = result.processedTags + unmatchedEvents;
+            const std::size_t       tagIndex   = nextTag;
             const gr::property_map& currentTag = tags[tagIndex];
             if (!checkValidTimingTag(currentTag)) {
                 result.messages.emplace_back(std::format("Invalid timing tag at index {}: {}", tagIndex, currentTag));
-                result.processedTags++;
+                nextTag++;
                 continue;
             }
             auto metaMap = currentTag.get_if<gr::property_map>(gr::tag::kTriggerMetaInfo);
             if (!metaMap) {
-                result.processedTags++;
+                nextTag++;
                 result.messages.emplace_back(std::format("Invalid type for trigger_meta_info value, expected property map, at index {}: {}", tagIndex, currentTag));
                 continue;
             }
             auto* maybeTagLocalTime  = metaMap->get_if<std::uint64_t>(gr::tag::kLocalTime);
             auto* maybeTriggerTime   = currentTag.get_if<std::uint64_t>(gr::tag::kTriggerTime);
             auto* maybeTriggerOffset = currentTag.get_if<float>(gr::tag::kTriggerOffset);
-            if (!maybeTagLocalTime || !maybeTriggerTime || !maybeTriggerOffset) {
-                result.processedTags++;
-                result.messages.emplace_back(std::format("Invalid type for local_time/trigger_time/trigger_offset, expected uint64_t/uint64_t/float, at index {}: {}", tagIndex, currentTag));
+            auto* maybeHWTrigger     = metaMap->get_if<bool>("HW-TRIGGER");
+            if (!maybeTagLocalTime || !maybeTriggerTime || !maybeTriggerOffset || !maybeHWTrigger) {
+                nextTag++;
+                result.messages.emplace_back(std::format("Invalid type for local_time/trigger_time/trigger_offset/HW-TRIGGER, expected uint64_t/uint64_t/float/bool, at index {}: {}", tagIndex, currentTag));
                 continue;
             }
             const auto currentTagLocalTime = std::chrono::nanoseconds(*maybeTagLocalTime);
             const auto currentTagWRTime    = std::chrono::nanoseconds(*maybeTriggerTime);
             const auto currentTagOffset    = std::chrono::round<std::chrono::nanoseconds>(std::chrono::duration<double>(*maybeTriggerOffset));
-            if (triggerIndex >= triggerSampleIndices.size()) {                                                                                                                                                                          // there are remaining events, but no more hw edges to match
-                if (!metaMap->find_value("HW-TRIGGER").value_or(gr::pmt::Value{}).holds<bool>() || (currentTagLocalTime + timeout) < (localAcqTime + std::chrono::nanoseconds(static_cast<long>(static_cast<float>(nSamples) * Ts)))) { // we are sure the hw edge cannot still arrive
-                    if (_lastMatchedTag) {                                                                                                                                                                                              // publish tags based on last matched trigger
-                        if (auto opt = alignTagRelativeToLastMatchedAndStore(result, currentTag)) {
-                            auto [streamIdx, mapIdx] = *opt;
-                            if (streamIdx >= nSamples) {
-                                break; // tag will be moved outside the current data chunk and has to be handled in the next iteration
-                            }
-                            result.processedSamples = std::max(result.processedSamples, streamIdx);
-                            pushTagOrdered({streamIdx, result.tagMaps[mapIdx]}, "realigned");
-                        } else {
-                            result.messages.emplace_back(std::format("Failed to realign tag relative to last matched trigger: {}", currentTag));
-                        }
-                        result.processedTags++;
-                    } else { // there is no previous tag, look at the next tag, but look at this one again before publishing the next sample
-                        unmatchedEvents++;
-                    }
-                    continue;
-                } else { // tag will not be consumed and handled in the next iteration
-                    break;
+            const auto placeWithoutEdge    = [&] { // relative to the last matched edge, or pending until an edge is matched; `false`: beyond this chunk, look again next time
+                if (!_lastMatchedTag) {
+                    pendingTags.push_back(tagIndex);
+                    nextTag++;
+                    return true;
                 }
+                if (auto opt = alignTagRelativeToLastMatchedAndStore(result, currentTag)) {
+                    auto [streamIdx, mapIdx] = *opt;
+                    if (streamIdx >= nSamples) {
+                        result.tagMaps.pop_back();
+                        return false;
+                    }
+                    result.processedSamples = std::max(result.processedSamples, streamIdx);
+                    pushTagOrdered({streamIdx, result.tagMaps[mapIdx]}, "realigned");
+                } else {
+                    result.messages.emplace_back(std::format("Failed to realign tag relative to last matched trigger: {}", currentTag));
+                }
+                nextTag++;
+                return true;
+            };
+            if (triggerIndex >= triggerSampleIndices.size()) {                                      // there are remaining events, but no more hw edges to match
+                if (!*maybeHWTrigger || (currentTagLocalTime + timeout) < timeOfSample(nSamples)) { // no edge announced, or it cannot arrive any more
+                    if (placeWithoutEdge()) {
+                        continue;
+                    }
+                }
+                break; // tag will not be consumed and handled in the next iteration
             }
             // below we still have tags and hw edges to match
             const auto currentFlankIndex = triggerSampleIndices[triggerIndex];
-            const auto currentFlankTime  = localAcqTime + std::chrono::nanoseconds(static_cast<unsigned long>(1e9f / sampleRate * static_cast<float>(currentFlankIndex)));
+            const auto currentFlankTime  = timeOfSample(currentFlankIndex);
 
             if ((currentTagLocalTime + timeout) < localAcqTime) { // outdated tag -> drop // evt0 in diagram
-                result.processedTags++;
+                nextTag++;
                 result.messages.emplace_back(std::format("dropping outdated tag1: {}", currentTag));
                 continue;
             }
 
-            const auto maybeHWTrigger = metaMap->get_if<bool>("HW-TRIGGER");
-            assert(maybeHWTrigger && "HW-TRIGGER should be bool");
-            if (!maybeHWTrigger) {
-                result.processedTags++;
-                continue;
-            }
-            if (!(*maybeHWTrigger) || (currentTagLocalTime + timeout) < currentFlankTime) {
-                // event either explicitly has no hardware trigger or the next hw edge is too far away
-                if (_lastMatchedTag) { // publish tags based on the last-matched trigger // evtB or evt5 in the diagram
-                    if (auto opt = alignTagRelativeToLastMatchedAndStore(result, currentTag)) {
-                        auto [streamIdx, mapIdx] = *opt;
-                        if (streamIdx >= nSamples) {
-                            break;
-                        }
-                        result.processedSamples = std::max(result.processedSamples, streamIdx);
-                        pushTagOrdered({streamIdx, result.tagMaps[mapIdx]}, "realigned");
-                    } else {
-                        result.messages.emplace_back(std::format("Failed to realign tag relative to last matched trigger: {}", currentTag));
-                    }
-                    result.processedTags++;
-                } else { // there is currently no previous matched tag, keep tags to attach after the next trigger was detected // evtA in diagram
-                    unmatchedEvents++;
+            if (!*maybeHWTrigger || (currentTagLocalTime + timeout) < currentFlankTime) {
+                // event either explicitly has no hardware trigger or the next hw edge is too far away // evtA, evtB or evt5 in the diagram
+                if (placeWithoutEdge()) {
+                    continue;
                 }
-                continue;
+                break;
             }
 
             if ((currentFlankTime + timeout) < currentTagLocalTime) { // hw edge without corresponding event
@@ -269,53 +256,40 @@ struct TimingMatcher {
 
             // regular case, next hw edge belongs to the next tag
             _lastMatchedTag = {currentFlankIndex, std::chrono::nanoseconds(currentTagWRTime).count()};
-            while (unmatchedEvents > 0) { // align all previously unaligned tags relative to this one
-                if (auto opt = alignTagRelativeToLastMatchedAndStore(result, tags[tagIndex - unmatchedEvents])) {
+            for (const std::size_t pending : pendingTags) { // align all previously unaligned tags relative to this one
+                if (auto opt = alignTagRelativeToLastMatchedAndStore(result, tags[pending])) {
                     auto [streamIdx, mapIdx] = *opt;
                     pushTagOrdered({streamIdx, result.tagMaps[mapIdx]}, "realigned-unmatchedEvent");
                 } else {
-                    result.messages.emplace_back(std::format("Failed to realign tag relative to last matched trigger: {}", currentTag));
+                    result.messages.emplace_back(std::format("Failed to realign tag relative to last matched trigger: {}", tags[pending]));
                 }
-                unmatchedEvents--;
-                result.processedTags++;
             }
+            pendingTags.clear();
             {
                 auto [streamIdx, mapIdx] = getOffsetAdjustedTagAndStore(result, currentFlankIndex, currentTagOffset, currentTag);
                 pushTagOrdered({streamIdx, result.tagMaps[mapIdx]}, "matched");
             }
             result.processedSamples = std::max(result.processedSamples, currentFlankIndex);
-            result.processedTags++;
+            nextTag++;
             triggerIndex++;
-        } // (result.processedTags < tags.size() || triggerIndex < triggerSampleIndices.size())
+        } // (nextTag < tags.size() || triggerIndex < triggerSampleIndices.size())
 
         if (_lastMatchedTag) { // re-adjust the last matched tag index relative to the start of the next sample chunk
             _lastMatchedTag->first -= static_cast<long>(result.processedSamples);
         }
-        while (unmatchedEvents > 0) { // drop outdated unmatched tags
-            auto& unconsumedTag = tags[result.processedTags];
-            auto  metaMap       = unconsumedTag.get_if<gr::property_map>(gr::tag::kTriggerMetaInfo);
-            if (!metaMap) {
-                result.processedTags++;
-                result.messages.emplace_back(std::format("Invalid type for trigger tag, expected property map"));
-                continue;
-            }
-            auto* maybeLocalTimeValue = metaMap->get_if<std::uint64_t>(gr::tag::kLocalTime);
-            if (!maybeLocalTimeValue) {
-                result.processedTags++;
-                result.messages.emplace_back(std::format("Invalid type for local time, expected uint64_t"));
-                continue;
-            }
-            const auto unconsumedTagLocalTime = std::chrono::nanoseconds(*maybeLocalTimeValue);
-            const auto lastSampleTime         = localAcqTime + std::chrono::nanoseconds(static_cast<uint64_t>(static_cast<float>(nSamples) * Ts));
-            if (unconsumedTagLocalTime < lastSampleTime - 2 * timeout) { // needs twice the timeout, since it is already contained once in the unpublished samples
-                result.processedTags++;
-                result.messages.emplace_back(std::format("dropping outdated(lastSampletTime={}, timeout={}) tag3: {}", lastSampleTime, timeout, unconsumedTag));
-            } else {
+        const auto  lastSampleTime = timeOfSample(nSamples);
+        std::size_t nOutdated      = 0UZ; // drop pending events that can no longer be matched, oldest first
+        for (const std::size_t pending : pendingTags) {
+            const auto pendingLocalTime = std::chrono::nanoseconds(*tags[pending].get_if<gr::property_map>(gr::tag::kTriggerMetaInfo)->get_if<std::uint64_t>(gr::tag::kLocalTime)); // checked when it became pending
+            if (pendingLocalTime >= lastSampleTime - 2 * timeout) {                                                                                                                 // needs twice the timeout, since it is already contained once in the unpublished samples
                 break;
             }
-            unmatchedEvents--;
+            result.messages.emplace_back(std::format("dropping outdated(lastSampletTime={}, timeout={}) tag3: {}", lastSampleTime, timeout, tags[pending]));
+            ++nOutdated;
         }
-
+        pendingTags.erase(pendingTags.begin(), pendingTags.begin() + static_cast<std::ptrdiff_t>(nOutdated));
+        result.processedTags  = pendingTags.empty() ? nextTag : pendingTags.front(); // the caller consumes a prefix: from the first pending event on, tags are presented again
+        result.processedEdges = triggerIndex;
         return result;
     }
 

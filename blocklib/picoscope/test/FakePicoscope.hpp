@@ -12,6 +12,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,6 +32,8 @@
  *   block-ready callback once); `getValuesBulk` fills every registered segment buffer and one over-range word per segment;
  * - sample values are `Config::signal(channel, capture, index)`; the default `encodeSample` lets a test decode the
  *   channel, capture and sample index from every value it receives;
+ * - a channel never set keeps its power-on state, enabled (as measured on a 4824A); `runStreaming` refuses a rate beyond
+ *   `Config::maxStreamingRate` summed over the enabled channels, as the driver does;
  * - `Config::fault` injects a status for any call; all calls are counted and their arguments recorded in `State`.
  * One device is shared by all instances; tests run one after the other and call `fakeDevice().reset(...)` first.
  */
@@ -38,7 +41,10 @@ namespace fair::picoscope::test {
 
 /// `channel · 4096 + (capture · 256 + index) mod 4096`: streaming (capture 0) keeps the index mod 4096,
 /// rapid block keeps capture mod 16 and index < 256; channels 0..7 stay within [0, 32767]
-[[nodiscard]] constexpr std::int16_t encodeSample(std::size_t channel, std::uint64_t capture, std::uint64_t index) { return static_cast<std::int16_t>(channel * 4096UZ + static_cast<std::size_t>((capture * 256U + index) % 4096U)); }
+[[nodiscard]] constexpr std::int16_t encodeSample(std::size_t channel, std::uint64_t capture, std::uint64_t index) { return static_cast<std::int16_t>(channel * 4096U + (capture * 256U + index) % 4096U); }
+
+/// what a real-time fake device delivers after its FIFO overran (`Config::deviceFifoSamples`)
+inline constexpr std::int16_t kCorruptSample = std::numeric_limits<std::int16_t>::min();
 
 struct DecodedSample {
     std::size_t   channel;
@@ -62,10 +68,16 @@ struct FakeDevice {
         std::size_t                                                                                  readyAfterPolls = 0UZ;                                       // `isReady` calls after `runBlock` before it reports ready
         std::function<std::int16_t(std::size_t channel, std::uint64_t capture, std::uint64_t index)> signal          = encodeSample;
         std::function<std::uint16_t(std::uint64_t capture, std::uint64_t index)>                     digitalSignal   = [](std::uint64_t capture, std::uint64_t index) { return static_cast<std::uint16_t>(capture * 256U + index); };
-        std::function<std::int16_t(std::uint64_t firstSample, std::size_t nSamples)>                 streamingOverRange; // over-range bits of one streaming callback
-        std::function<std::int16_t(std::uint64_t capture)>                                           captureOverRange;   // over-range bits of one capture
-        std::function<std::uint32_t(std::uint32_t requestedInterval)>                                streamingInterval;  // actual interval returned by `runStreaming`
-        std::function<PICO_STATUS(std::string_view call, std::size_t nthCall)>                       fault;              // PICO_OK: no fault
+        std::function<std::int16_t(std::uint64_t firstSample, std::size_t nSamples)>                 streamingOverRange{}; // over-range bits of one streaming callback
+        std::function<std::int16_t(std::uint64_t capture)>                                           captureOverRange{};   // over-range bits of one capture
+        std::function<std::uint32_t(std::uint32_t requested, double secondsPerUnit)>                 streamingInterval{};  // actual interval `runStreaming` returns, in the requested unit
+        std::function<PICO_STATUS(std::string_view call, std::size_t nthCall)>                       fault{};              // PICO_OK: no fault
+        std::chrono::milliseconds                                                                    pollDelay{0};         // `getStreamingLatestValues` spends this long inside the driver (models its latency)
+        // real-time device (instead of `streamingChunks`): samples accrue at the streaming rate into a FIFO of this many samples;
+        // a backlog beyond it corrupts the stream silently until it restarts (as measured on a 4824A polled too slowly)
+        std::uint64_t deviceFifoSamples = 0U;
+        double        maxStreamingRate  = 0.0;                                     // S/s summed over the enabled channels that `runStreaming` accepts; 0: no limit
+        std::size_t   modelChannels     = std::numeric_limits<std::size_t>::max(); // analog channels of the model; a family's smaller models lack the higher ones
     };
 
     struct ChannelSetting {
@@ -76,6 +88,8 @@ struct FakeDevice {
     };
 
     struct SimpleTrigger {
+        static constexpr int kDigitalPort = -2; // `source` of a digital-port trigger
+
         bool          enabled       = false;
         int           source        = -1;
         std::int16_t  threshold     = 0;
@@ -93,14 +107,20 @@ struct FakeDevice {
         bool                                                             digitalPortsEnabled = false;
         std::int16_t                                                     digitalThreshold    = 0;
         // streaming
-        bool          streaming          = false;
-        std::uint32_t requestedInterval  = 0U;
-        int           intervalUnits      = -1;
-        std::uint32_t overviewSize       = 0U;
-        std::uint32_t writePosition      = 0U;
-        std::uint64_t streamed           = 0U; // samples delivered since the device was reset
-        std::size_t   chunkIndex         = 0UZ;
-        std::size_t   streamingCallbacks = 0UZ;
+        bool                                  streaming          = false;
+        std::uint32_t                         requestedInterval  = 0U;
+        int                                   intervalUnits      = -1;
+        std::uint32_t                         overviewSize       = 0U;
+        std::uint32_t                         writePosition      = 0U;
+        std::uint64_t                         streamed           = 0U; // samples delivered since the device was reset
+        std::size_t                           chunkIndex         = 0UZ;
+        std::size_t                           streamingCallbacks = 0UZ;
+        std::size_t                           streamsWithTrigger = 0UZ; // streams started while a driver trigger was armed
+        std::size_t                           callsAfterClose    = 0UZ; // driver calls that found the unit closed: a use after close
+        std::uint64_t                         deviceStreamed     = 0U;  // `streamed` when the current stream started
+        std::chrono::steady_clock::time_point streamStart{};
+        double                                streamRate  = 0.0;   // Hz, from the interval `runStreaming` returned
+        bool                                  fifoOverrun = false; // the real-time device lost data: everything delivered since is corrupt
         // rapid block
         std::uint32_t nCaptures                                             = 1U;
         std::uint32_t memorySegments                                        = 1U;
@@ -294,6 +314,9 @@ struct FakePicoscope : TBase {
         if (const PICO_STATUS status = device.enter("setChannel"); status != PICO_OK) {
             return status;
         }
+        if (static_cast<std::size_t>(channel) >= device.config.modelChannels) {
+            return PICO_INVALID_CHANNEL;
+        }
         device.state.channels[static_cast<int>(channel)] = {.enabled = enabled != 0, .coupling = static_cast<int>(coupling), .range = static_cast<int>(range), .analogOffset = analogOffset};
         return PICO_OK;
     }
@@ -333,7 +356,15 @@ struct FakePicoscope : TBase {
         return device.enter("setDigitalPorts");
     }
 
-    [[nodiscard]] PICO_STATUS setTriggerDigitalPort(unsigned int /*pinNumber*/, TriggerDirection /*direction*/) const { return call("setTriggerDigitalPort"); }
+    [[nodiscard]] PICO_STATUS setTriggerDigitalPort(unsigned int /*pinNumber*/, TriggerDirection /*direction*/) const {
+        FakeDevice&      device = fakeDevice();
+        std::scoped_lock lock(device.mutex);
+        if (const PICO_STATUS status = device.enter("setTriggerDigitalPort"); status != PICO_OK) {
+            return status;
+        }
+        device.state.trigger = FakeDevice::SimpleTrigger{.enabled = true, .source = FakeDevice::SimpleTrigger::kDigitalPort}; // cleared by a disabled simple trigger
+        return PICO_OK;
+    }
 
     [[nodiscard]] PICO_STATUS driverStop() const {
         FakeDevice&      device = fakeDevice();
@@ -352,11 +383,21 @@ struct FakePicoscope : TBase {
         device.state.requestedInterval = *sampleInterval;
         device.state.intervalUnits     = static_cast<int>(timeUnits);
         if (device.config.streamingInterval) {
-            *sampleInterval = device.config.streamingInterval(*sampleInterval);
+            *sampleInterval = device.config.streamingInterval(*sampleInterval, secondsPerUnit(timeUnits));
         }
-        device.state.overviewSize  = overviewBufferSize;
-        device.state.writePosition = 0U;
-        device.state.streaming     = true;
+        const double rate            = 1.0 / (static_cast<double>(*sampleInterval) * secondsPerUnit(timeUnits));
+        const auto   enabledChannels = std::ranges::count_if(std::views::iota(0, static_cast<int>(TBase::kNAnalogChannels)), [&device](int channel) { return enabledOnDevice(device, channel); });
+        if (device.config.maxStreamingRate > 0.0 && rate * static_cast<double>(enabledChannels) > device.config.maxStreamingRate) {
+            return PICO_INVALID_SAMPLE_INTERVAL;
+        }
+        device.state.overviewSize   = overviewBufferSize;
+        device.state.writePosition  = 0U;
+        device.state.streaming      = true;
+        device.state.streamStart    = std::chrono::steady_clock::now();
+        device.state.streamRate     = rate;
+        device.state.fifoOverrun    = false;
+        device.state.deviceStreamed = device.state.streamed;
+        device.state.streamsWithTrigger += device.state.trigger && device.state.trigger->enabled ? 1UZ : 0UZ;
         return PICO_OK;
     }
 
@@ -368,11 +409,27 @@ struct FakePicoscope : TBase {
         if (const PICO_STATUS status = device.enter("getStreamingLatestValues"); status != PICO_OK) {
             return status;
         }
+        if (config.pollDelay.count() > 0) {
+            const std::chrono::milliseconds delay = config.pollDelay;
+            lock.unlock();
+            std::this_thread::sleep_for(delay);
+            lock.lock();
+        }
+        if (!state.open) {
+            ++state.callsAfterClose;
+            return PICO_INVALID_HANDLE;
+        }
         if (!state.streaming || state.overviewSize == 0U) {
             return PICO_NOT_USED_IN_THIS_CAPTURE_MODE;
         }
         std::size_t nSamples = config.streamingChunks.empty() ? 0UZ : config.streamingChunks[state.chunkIndex++ % config.streamingChunks.size()];
-        nSamples             = static_cast<std::size_t>(std::min<std::uint64_t>(nSamples, config.streamingTotal - std::min(config.streamingTotal, state.streamed)));
+        if (config.deviceFifoSamples > 0U) { // what the device acquired since the stream started and nobody fetched yet
+            const auto acquired = state.deviceStreamed + static_cast<std::uint64_t>(std::chrono::duration<double>(std::chrono::steady_clock::now() - state.streamStart).count() * state.streamRate);
+            const auto backlog  = acquired - std::min(acquired, state.streamed);
+            state.fifoOverrun   = state.fifoOverrun || backlog > config.deviceFifoSamples;
+            nSamples            = static_cast<std::size_t>(backlog);
+        }
+        nSamples = static_cast<std::size_t>(std::min<std::uint64_t>(nSamples, config.streamingTotal - std::min(config.streamingTotal, state.streamed)));
         if (state.writePosition >= state.overviewSize) {
             state.writePosition = 0U;
         }
@@ -385,7 +442,7 @@ struct FakePicoscope : TBase {
                 continue;
             }
             for (std::size_t i = 0UZ; i < nSamples; ++i) {
-                buffer[state.writePosition + i] = sampleValue(device, key.first, 0U, state.streamed + i);
+                buffer[state.writePosition + i] = state.fifoOverrun ? kCorruptSample : sampleValue(device, key.first, 0U, state.streamed + i);
             }
         }
         const std::int16_t  overRange  = config.streamingOverRange ? config.streamingOverRange(state.streamed, nSamples) : std::int16_t{0};
@@ -403,6 +460,10 @@ struct FakePicoscope : TBase {
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("runBlock"); status != PICO_OK) {
             return status;
+        }
+        const auto enabledChannels = std::ranges::count_if(std::views::iota(0, static_cast<int>(TBase::kNAnalogChannels)), [&device](int channel) { return enabledOnDevice(device, channel); });
+        if (static_cast<std::uint64_t>(noOfPreTriggerSamples + noOfPostTriggerSamples) * static_cast<std::uint64_t>(enabledChannels) > device.config.memorySamples / device.state.memorySegments) {
+            return PICO_TOO_MANY_SAMPLES; // the enabled channels share a segment's memory (measured on a 4824A: exactly nMaxSamples / enabled)
         }
         FakeDevice::State& state  = device.state;
         state.preSamples          = noOfPreTriggerSamples;
@@ -470,6 +531,12 @@ struct FakePicoscope : TBase {
     }
 
 private:
+    static double secondsPerUnit(TimeUnitsType units) {
+        constexpr std::array<std::pair<TimeUnits, double>, 6> kSeconds{{{TimeUnits::fs, 1e-15}, {TimeUnits::ps, 1e-12}, {TimeUnits::ns, 1e-9}, {TimeUnits::us, 1e-6}, {TimeUnits::ms, 1e-3}, {TimeUnits::s, 1.0}}};
+        const auto                                            it = std::ranges::find_if(kSeconds, [units](const auto& unit) { return TBase::convertTimeUnits(unit.first) == units; });
+        return it == kSeconds.end() ? 1e-9 : it->second;
+    }
+
     static PICO_STATUS call(std::string_view name) {
         FakeDevice&      device = fakeDevice();
         std::scoped_lock lock(device.mutex);
@@ -484,6 +551,12 @@ private:
         return std::min(device.config.capturesPerArm, device.state.nCaptures);
     }
 
+    /// a channel never set keeps its power-on state: enabled, if the model has it; requires `device.mutex`
+    static bool enabledOnDevice(const FakeDevice& device, int channel) {
+        const auto it = device.state.channels.find(channel);
+        return it == device.state.channels.end() ? static_cast<std::size_t>(channel) < device.config.modelChannels : it->second.enabled;
+    }
+
     /// value of a channel's sample, or the low/high byte of the digital ports; requires `device.mutex`
     static std::int16_t sampleValue(const FakeDevice& device, int channel, std::uint64_t capture, std::uint64_t index) {
         if constexpr (TBase::kNDigitalChannels > 0UZ) {
@@ -493,7 +566,7 @@ private:
                 return static_cast<std::int16_t>(port == 0 ? (word & 0xFFU) : (word >> 8U));
             }
         }
-        if (const auto it = device.state.channels.find(channel); it == device.state.channels.end() || !it->second.enabled) {
+        if (!enabledOnDevice(device, channel)) {
             return 0;
         }
         return device.config.signal(static_cast<std::size_t>(channel), capture, index);
