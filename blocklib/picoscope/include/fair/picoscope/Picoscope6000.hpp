@@ -76,7 +76,7 @@ struct Picoscope6000 {
     }
 
     // picoscope-6000-series-programmers-guide.pdf, p. 24: tS = 2^n / 5 GHz for n < 5, (n - 4) / 156.25 MHz from n = 5
-    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClock = 5e9, .nFirst = 0U, .nLinear = 5U, .linearClock = 156.25e6, .linearOffset = 4};
+    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClockHz = 5e9, .firstTimebase = 0U, .firstLinearTimebase = 5U, .linearClockHz = 156.25e6, .linearOffset = 4};
 
     [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 

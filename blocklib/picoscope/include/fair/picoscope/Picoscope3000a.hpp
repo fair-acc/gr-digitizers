@@ -80,7 +80,7 @@ struct Picoscope3000a {
     int16_t _handle;
 
     // picoscope-3000-series-a-api-programmers-guide.pdf, p. 15: tS = 2^n / 1 GHz for n < 3, (n - 2) / 125 MHz from n = 3
-    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClock = 1e9, .nFirst = 0U, .nLinear = 3U, .linearClock = 125e6, .linearOffset = 2};
+    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 0U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
 
     [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 

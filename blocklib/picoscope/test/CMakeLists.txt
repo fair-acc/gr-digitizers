@@ -36,7 +36,7 @@ set_tests_properties(qa_Picoscope PROPERTIES ENVIRONMENT QA_PICOSCOPE_RUN_ALL=1)
 add_ut_device_test(qa_PicoscopeAPI 600)
 add_ut_test_tool(qa_PicoscopePerformanceMonitor)
 add_ut_test(qa_TimingMatcher)
-add_ut_test(qa_PicoscopeFakeDriver)
+add_ut_test(qa_SimulatedPicoscope)
 
 if(NOT EMSCRIPTEN AND NOT CLANG)
   add_ut_device_test(qa_PicoscopeTiming 1200) # a family's scenarios skip themselves without its PicoScope or a timing

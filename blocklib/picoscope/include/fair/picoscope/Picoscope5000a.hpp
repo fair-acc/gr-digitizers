@@ -27,7 +27,9 @@ struct Picoscope5000a {
     using BlockReadyType        = ps5000aBlockReady;
     using RatioModeType         = PS5000A_RATIO_MODE;
     using DeviceResolutionType  = PS5000A_DEVICE_RESOLUTION;
-    using NSamplesType          = int32_t;
+
+    static constexpr DeviceResolutionType kOpenResolution = PS5000A_DR_8BIT; // the unit is opened at
+    using NSamplesType                                    = int32_t;
 
     int16_t _handle;
 
@@ -69,20 +71,24 @@ struct Picoscope5000a {
         return PS5000A_MAX_TIME_UNITS;
     }
 
-    [[nodiscard]] constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) const {
-        // picoscope-5000-series-a-api-programmers-guide.pdf, p. 28: the timebase table depends on the ADC resolution
+    /// the timebase table at an ADC resolution (picoscope-5000-series-a-api-programmers-guide.pdf, p. 28)
+    [[nodiscard]] static std::expected<detail::TimebaseLayout, Error> timebaseLayout(DeviceResolutionType resolution) {
+        switch (resolution) {
+        case PS5000A_DR_8BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 0U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
+        case PS5000A_DR_12BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 1U, .firstLinearTimebase = 4U, .linearClockHz = 62.5e6, .linearOffset = 3};
+        case PS5000A_DR_14BIT:
+        case PS5000A_DR_15BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 3U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
+        case PS5000A_DR_16BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 4U, .firstLinearTimebase = 4U, .linearClockHz = 62.5e6, .linearOffset = 3};
+        }
+        return std::unexpected(Error(std::format("Unsupported device resolution: {}", static_cast<int>(resolution))));
+    }
+
+    [[nodiscard]] std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) const {
         DeviceResolutionType deviceResolution;
         if (const auto status = getDeviceResolution(&deviceResolution); status != PICO_OK) {
             return std::unexpected(Error(status));
         }
-        switch (deviceResolution) {
-        case PS5000A_DR_8BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 0U, .nLinear = 3U, .linearClock = 125e6, .linearOffset = 2}, desiredFreq);
-        case PS5000A_DR_12BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 1U, .nLinear = 4U, .linearClock = 62.5e6, .linearOffset = 3}, desiredFreq);
-        case PS5000A_DR_14BIT:
-        case PS5000A_DR_15BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 3U, .nLinear = 3U, .linearClock = 125e6, .linearOffset = 2}, desiredFreq);
-        case PS5000A_DR_16BIT: return detail::nearestTimebase({.fastClock = 1e9, .nFirst = 4U, .nLinear = 4U, .linearClock = 62.5e6, .linearOffset = 3}, desiredFreq);
-        }
-        return std::unexpected(Error(std::format("Unsupported device resolution: {}", static_cast<int>(deviceResolution))));
+        return timebaseLayout(deviceResolution).transform([desiredFreq](const detail::TimebaseLayout& layout) { return detail::nearestTimebase(layout, desiredFreq); });
     }
 
     static constexpr std::expected<CouplingType, Error> convertToCoupling(Coupling coupling) {
@@ -115,19 +121,19 @@ struct Picoscope5000a {
 
     PICO_STATUS getTimebase2(uint32_t timebase, int32_t noSamples, float* timeIntervalNanoseconds, int32_t* maxSamples, uint32_t segmentIndex) const { return ps5000aGetTimebase2(_handle, timebase, noSamples, timeIntervalNanoseconds, maxSamples, segmentIndex); }
 
-    PICO_STATUS openUnit(const std::string& serialNumber) { // TODO: do we need to make `resolution` a setting?
-        if (serialNumber.empty()) {                         // take any if no serial number is provided (useful for testing purposes)
-            return ps5000aOpenUnit(&_handle, nullptr, PS5000A_DR_8BIT);
+    PICO_STATUS openUnit(const std::string& serialNumber) {
+        if (serialNumber.empty()) { // take any if no serial number is provided (useful for testing purposes)
+            return ps5000aOpenUnit(&_handle, nullptr, kOpenResolution);
         } else {
-            return ps5000aOpenUnit(&_handle, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), PS5000A_DR_8BIT);
+            return ps5000aOpenUnit(&_handle, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), kOpenResolution);
         }
     }
 
     static PICO_STATUS openUnitAsync(std::int16_t* status, const std::string& serialNumber) {
         if (serialNumber.empty()) {
-            return ps5000aOpenUnitAsync(status, nullptr, PS5000A_DR_8BIT);
+            return ps5000aOpenUnitAsync(status, nullptr, kOpenResolution);
         } else {
-            return ps5000aOpenUnitAsync(status, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), PS5000A_DR_8BIT);
+            return ps5000aOpenUnitAsync(status, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), kOpenResolution);
         }
     }
 
