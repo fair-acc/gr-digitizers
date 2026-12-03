@@ -796,6 +796,15 @@ public:
             return serialNumberValue->value_or(std::string{});
         };
 
+        if (newSettings.contains("channel_ranges")) { // put back what the device uses: GR4 keeps it, so the setting, the scaling and the signal info agree
+            std::vector<float> used = channel_ranges.value | std::views::transform(supportedRange<TPSImpl>) | std::ranges::to<std::vector>();
+            for (const auto& [i, requested, range] : std::views::zip(std::views::iota(0UZ), channel_ranges.value, used)) {
+                if (requested != range) {
+                    gr::log::warning("{}: channel_ranges[{}] = {} V is not a range of this model: ±{} V is used", this->name.value, i, requested, range);
+                }
+            }
+            channel_ranges.value = std::move(used);
+        }
         if (!_picoscope || serial_number != getOldSettingsSerialNumber()) {
             _picoscope.emplace(serial_number, verbose_console);
         }
@@ -811,7 +820,13 @@ public:
         }
 
         constexpr std::array kAcquisitionSettings{"serial_number", "sample_rate", "pre_samples", "post_samples", "n_captures", "channel_ids", "channel_ranges", "channel_analog_offsets", "channel_couplings", "trigger_source", "trigger_threshold", "trigger_direction", "digital_port_enable", "signal_scales", "signal_offsets"};
-        if (gr::lifecycle::isActive(this->state()) && std::ranges::any_of(kAcquisitionSettings, [&newSettings](const char* key) { return newSettings.contains(key); })) {
+        const bool           rateInUse = _picoscope && sample_rate == _picoscope->actualSampleRate(); // put back by `applyActualSampleRate`
+        const auto           changed   = [&](std::string_view key) {                                  // a context activation stages every stored setting, changed or not
+            const auto now    = newSettings.find(key);
+            const auto before = oldSettings.find(key);
+            return now != newSettings.end() && (before == oldSettings.end() || !((*before).second == (*now).second));
+        };
+        if (gr::lifecycle::isActive(this->state()) && std::ranges::any_of(kAcquisitionSettings, [&](std::string_view key) { return changed(key) && !(rateInUse && key == "sample_rate"); })) {
             _acquisitionRestartPending = true;
         }
     }
@@ -909,7 +924,8 @@ public:
         return true;
     }
 
-    /// the driver's actual sampling rate once acquiring, else the requested `sample_rate`; hands it to the matcher and logs a deviation once per change
+    /// the driver's actual sampling rate once acquiring, else the requested `sample_rate`; hands it to the matcher and, when it differs,
+    /// puts it back into `sample_rate` (as `settingsChanged` does for `channel_ranges`), applied at the next settings check without a restart
     float applyActualSampleRate() {
         const float actual = _picoscope ? _picoscope->actualSampleRate() : 0.f;
         if (actual <= 0.f) {
@@ -918,8 +934,10 @@ public:
         if (actual != _reportedSampleRate) {
             _reportedSampleRate    = actual;
             _tagMatcher.sampleRate = actual;
-            if (std::abs(actual - sample_rate) > 1e-6f * sample_rate) {
-                gr::log::info("{}: sample_rate {} Hz requested, the device samples at {} Hz", this->name.value, sample_rate.value, actual);
+            if (actual != sample_rate) {
+                gr::log::warning("{}: sample_rate {} Hz is not a rate of this device: {} Hz is used", this->name.value, sample_rate.value, actual);
+                std::ignore = this->settings().set({{"sample_rate", actual}}); // as GR4's `nameTriggerAfterBlock`: stored,
+                std::ignore = this->settings().activateContext();              // staged, applied at the loop's next settings check
             }
         }
         return actual;
