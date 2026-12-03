@@ -5,6 +5,7 @@
 
 #include <gnuradio-4.0/Block.hpp>
 #include <gnuradio-4.0/Logger.hpp>
+#include <gnuradio-4.0/TriggerMatcher.hpp>
 #include <gnuradio-4.0/algorithm/dataset/DataSetUtils.hpp>
 #include <gnuradio-4.0/thread/thread_pool.hpp>
 
@@ -225,16 +226,8 @@ public:
     using SuperT::SuperT; // inherit Block constructor
 
     gr::work::Result work(std::size_t requestedWork = std::numeric_limits<std::size_t>::max(), [[maybe_unused]] gr::device::DeviceContext& computeBackend = gr::device::hostBackend()) noexcept {
-        if (!gr::lifecycle::isActive(this->state())) {
-            return {requestedWork, 0UZ, gr::work::Status::DONE};
-        }
-        if (this->disconnect_on_done && this->hasNoDownStreamConnectedChildren()) {
-            this->requestStop();
-            return {requestedWork, 0UZ, gr::work::Status::DONE};
-        }
-        if (_ioTask.hasFinished()) { // the acquisition ended (driver failure, `trigger_once`)
-            this->requestStop();
-            return {requestedWork, 0UZ, gr::work::Status::DONE};
+        if (auto done = this->ioTaskDone(requestedWork, _ioTask)) { // also when the acquisition ended (driver failure, `trigger_once`)
+            return *done;
         }
         return {requestedWork, 1UZ, gr::work::Status::OK};
     }
@@ -383,9 +376,10 @@ public:
                 }
             }
         });
-        const float                           sampleRate      = applyActualSampleRate();
-        const auto                            acqStartTime    = acquisitionTime - std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples)));
-        acquisitionTime                                       = acquisitionTime - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples + _unpublishedSamples))));
+        _droppedSamples += static_cast<std::size_t>(_picoscope->takeSamplesLostToPauses()); // the acquisition paused for a generator setting
+        const float sampleRate   = applyActualSampleRate();
+        const auto  acqStartTime = acquisitionTime - std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples)));
+        acquisitionTime          = acquisitionTime - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(static_cast<long>(1e9f / sampleRate * static_cast<float>(nSamples + _unpublishedSamples))));
         if (!pollResult && driverFailed(pollResult.error())) {
             publishNothing();
             return gr::work::Status::DONE;

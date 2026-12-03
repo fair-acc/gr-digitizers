@@ -3,6 +3,9 @@
 
 #include <boost/ut.hpp>
 
+#include <gnuradio-4.0/Block.hpp>
+#include <gnuradio-4.0/Tensor.hpp>
+
 #include <fair/picoscope/Picoscope3000a.hpp>
 #include <fair/picoscope/Picoscope4000a.hpp>
 #include <fair/picoscope/Picoscope5000a.hpp>
@@ -11,6 +14,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -20,8 +25,10 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <type_traits>
+#include <vector>
 
 /**
  * Device detection for the hardware tests: a test that needs a PicoScope family (or also a WR timing receiver) is registered
@@ -32,6 +39,67 @@ namespace fair::picoscope::test {
 
 /// the PicoScope driver families the hardware tests run against
 using PicoscopeTypes = std::tuple<Picoscope3000a, Picoscope4000a, Picoscope5000a, Picoscope6000>;
+
+/// polls `condition` every millisecond until it holds or `timeout` expires (state owned by the scheduler's threads)
+template<typename TCondition>
+[[nodiscard]] bool awaitCondition(std::chrono::milliseconds timeout, TCondition condition) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (condition()) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return condition();
+}
+
+/// emits `waveform` once, as one tensor item
+struct WaveformSource : gr::Block<WaveformSource> {
+    gr::TensorPortOut<float> out;
+    std::vector<float>       waveform;
+    GR_MAKE_REFLECTABLE(WaveformSource, out, waveform);
+
+    bool              _sent = false;
+    std::atomic<bool> _released{true}; // the test may hold the waveform back
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& output) {
+        if (_sent || !_released || output.size() == 0UZ) {
+            output.publish(0UZ);
+            return _sent ? gr::work::Status::DONE : gr::work::Status::OK;
+        }
+        const std::array<std::size_t, 1> extents{waveform.size()};
+        auto                             view = gr::emit(output, 0UZ, extents);
+        if (!view) {
+            return gr::work::Status::ERROR; // on a scheduler worker: the test sees the block's error, not an assertion thrown here
+        }
+        std::ranges::copy(waveform, view->begin());
+        output.publish(1UZ);
+        _sent = true;
+        return gr::work::Status::OK;
+    }
+};
+
+/// one sample tagged `trigger_name` = `event_name`, published once the test sets `_released`
+struct ReleasedEvent : gr::Block<ReleasedEvent> {
+    gr::PortOut<std::uint8_t> out;
+    std::string               event_name = "EVT";
+    GR_MAKE_REFLECTABLE(ReleasedEvent, out, event_name);
+
+    std::atomic<bool> _released{false};
+    bool              _sent = false;
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& output) {
+        if (_sent || !_released || output.size() == 0UZ) {
+            output.publish(0UZ);
+            return gr::work::Status::OK;
+        }
+        output[0] = 0U;
+        output.publishTag(gr::property_map{{gr::tag::kTriggerName, event_name}}, 0UZ);
+        output.publish(1UZ);
+        _sent = true;
+        return gr::work::Status::OK;
+    }
+};
 
 inline constexpr std::string_view kPicoUsbVendorId = "0ce9"; // Pico Technology Ltd.
 

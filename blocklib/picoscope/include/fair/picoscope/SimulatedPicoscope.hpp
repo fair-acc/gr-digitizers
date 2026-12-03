@@ -10,6 +10,8 @@
 #include <gnuradio-4.0/meta/utils.hpp>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <concepts>
 #include <cstdint>
@@ -52,6 +54,70 @@ inline constexpr std::string_view kSimulatedSerial = "SIM/0001"; // the device a
     case 6UZ: return std::cos(kTwoPi * 1e3 * t);
     default: return 0.0;
     }
+}
+
+/// a simulated signal generator's setting, as the driver calls left it
+struct SimulatedGenerator {
+    static constexpr double       kDacHz           = 80e6; // the arbitrary waveform's phase accumulator clock (4000A)
+    static constexpr std::int16_t kArbitraryMin    = -32768;
+    static constexpr std::int16_t kArbitraryMax    = 32767;
+    static constexpr std::size_t  kArbitraryMinLen = 10UZ;
+    static constexpr std::size_t  kArbitraryMaxLen = 16384UZ;
+    static constexpr auto         kUploadDuration  = std::chrono::milliseconds(2);
+
+    bool                      on          = false;
+    SignalType                type        = SignalType::DcVoltage;
+    double                    frequency   = 0.0; // Hz: periods per second (an arbitrary buffer: repetitions per second)
+    double                    offsetVolts = 0.0;
+    double                    pkToPkVolts = 0.0;
+    std::vector<std::int16_t> arbitrary;
+    std::uint32_t             shots   = 0U; // periods per software trigger; 0: continuous
+    SigGenTrigger             trigger = SigGenTrigger::None;
+    std::vector<double>       triggers; // software triggers [s since the device's epoch]
+};
+
+/// the generator's output in V at `t` seconds: continuous, or `shots` periods after each software trigger; before the first burst it
+/// holds the waveform's first value, after a burst its last one, and the square and triangle start as on a 4824A (measured)
+[[nodiscard]] inline double generatorVolts(const SimulatedGenerator& generator, double t) {
+    const auto unitAt = [&generator](double phase) { // −1 … 1 at phase ∈ [0, 1]
+        using enum SignalType;
+        switch (generator.type) {
+        case Sine: return std::sin(2.0 * std::numbers::pi * phase);
+        case Square: return phase >= 0.25 && phase < 0.75 ? 1.0 : -1.0;
+        case Triangle: {
+            if (phase < 0.25) {
+                return 4.0 * phase;
+            }
+            return phase < 0.75 ? 2.0 - 4.0 * phase : 4.0 * phase - 4.0;
+        }
+        case RampUp: return 2.0 * phase - 1.0;
+        case RampDown: return 1.0 - 2.0 * phase;
+        case Sinc: return phase == 0.5 ? 1.0 : std::sin(10.0 * std::numbers::pi * (phase - 0.5)) / (10.0 * std::numbers::pi * (phase - 0.5));
+        case Gaussian: return 2.0 * std::exp(-std::pow(6.0 * (phase - 0.5), 2.0)) - 1.0;
+        case HalfSine: return 2.0 * std::sin(std::numbers::pi * phase) - 1.0;
+        case Arbitrary: {
+            if (generator.arbitrary.empty()) {
+                return 0.0;
+            }
+            const auto sample = generator.arbitrary[std::min(generator.arbitrary.size() - 1UZ, static_cast<std::size_t>(phase * static_cast<double>(generator.arbitrary.size())))];
+            return 2.0 * (static_cast<double>(sample) - SimulatedGenerator::kArbitraryMin) / (SimulatedGenerator::kArbitraryMax - SimulatedGenerator::kArbitraryMin) - 1.0;
+        }
+        case DcVoltage:
+        default: return 0.0;
+        }
+    };
+    double phase = generator.frequency * t;
+    if (generator.trigger == SigGenTrigger::Software) {
+        const auto burst = std::ranges::find_if(generator.triggers | std::views::reverse, [t](double trigger) { return trigger <= t; });
+        if (burst == (generator.triggers | std::views::reverse).end()) {
+            return generator.offsetVolts + generator.pkToPkVolts / 2.0 * unitAt(0.0);
+        }
+        phase = (t - *burst) * generator.frequency;
+        if (generator.shots > 0U && phase >= static_cast<double>(generator.shots)) {
+            return generator.offsetVolts + generator.pkToPkVolts / 2.0 * unitAt(std::nextafter(1.0, 0.0));
+        }
+    }
+    return generator.offsetVolts + generator.pkToPkVolts / 2.0 * unitAt(phase - std::floor(phase));
 }
 
 /// `channel · 4096 + (capture · 256 + index) mod 4096`: streaming (capture 0) keeps the index mod 4096,
@@ -136,6 +202,8 @@ struct SimulatedDevice {
         std::size_t                           callsAfterClose    = 0UZ;                              // driver calls that found the unit closed: a use after close
         std::uint64_t                         deviceStreamed     = 0U;                               // `streamed` when the current stream started
         std::chrono::steady_clock::time_point epoch              = std::chrono::steady_clock::now(); // t = 0 of the bench signals
+        SimulatedGenerator                    generator;
+        std::size_t                           overlappingCalls = 0UZ; // driver calls made while another was in flight (refused: `PICO_DRIVER_FUNCTION`)
         std::chrono::steady_clock::time_point streamStart{};
         double                                streamRate  = 0.0;   // Hz, from the interval `runStreaming` returned
         bool                                  fifoOverrun = false; // the real-time device lost data: everything delivered since is corrupt
@@ -157,10 +225,28 @@ struct SimulatedDevice {
         std::map<std::string, std::size_t, std::less<>> calls; // every driver call, counted by name
     };
 
-    std::mutex  mutex;
-    std::string serial;
-    Config      config;
-    State       state;
+    /// a driver call in flight: the driver accepts one call at a time and refuses another with `PICO_DRIVER_FUNCTION`
+    struct CallInFlight {
+        SimulatedDevice& device;
+        bool             overlaps;
+
+        explicit CallInFlight(SimulatedDevice& device_) : device(device_), overlaps(device_.callsInFlight.fetch_add(1) > 0) {}
+        CallInFlight(const CallInFlight&)            = delete;
+        CallInFlight& operator=(const CallInFlight&) = delete;
+        ~CallInFlight() { device.callsInFlight.fetch_sub(1); }
+    };
+
+    std::mutex       mutex;
+    std::string      serial;
+    Config           config;
+    State            state;
+    std::atomic<int> callsInFlight{0}; // the driver accepts one call at a time and refuses another with `PICO_DRIVER_FUNCTION`
+
+    PICO_STATUS refuseOverlap() {
+        std::scoped_lock lock(mutex);
+        ++state.overlappingCalls;
+        return PICO_DRIVER_FUNCTION;
+    }
 
     void reset(Config newConfig) {
         std::scoped_lock lock(mutex);
@@ -262,8 +348,12 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS openUnit(const std::string& serialNumber) {
-        _openSerial             = serialNumber.empty() ? std::string(kSimulatedSerial) : serialNumber;
-        SimulatedDevice& device = this->device();
+        _openSerial                                = serialNumber.empty() ? std::string(kSimulatedSerial) : serialNumber;
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("openUnit"); status != PICO_OK) {
             return status;
@@ -275,8 +365,12 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS openUnitAsync(std::int16_t* status, const std::string& serialNumber) {
-        _openSerial             = serialNumber.empty() ? std::string(kSimulatedSerial) : serialNumber;
-        SimulatedDevice& device = this->device();
+        _openSerial                                = serialNumber.empty() ? std::string(kSimulatedSerial) : serialNumber;
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS injected = device.enter("openUnitAsync"); injected != PICO_OK) {
             *status = 0;
@@ -287,7 +381,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS openUnitProgress(std::int16_t* progressPercent, std::int16_t* complete) {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("openUnitProgress"); status != PICO_OK) {
             return status;
@@ -299,6 +397,51 @@ struct SimulatedPicoscope : TBase {
         });
     }
 
+    [[nodiscard]] PICO_STATUS setSigGenBuiltIn(std::int32_t offsetMicroVolts, std::uint32_t pkToPkMicroVolts, SignalType type, double frequency, std::uint32_t shots, SigGenTrigger trigger) const {
+        if (type == SignalType::Arbitrary) {
+            return PICO_INVALID_PARAMETER;
+        }
+        return setGenerator("setSigGenBuiltIn", {.on = true, .type = type, .frequency = frequency, .offsetVolts = offsetMicroVolts * 1e-6, .pkToPkVolts = pkToPkMicroVolts * 1e-6, .arbitrary = {}, .shots = shots, .trigger = trigger, .triggers = {}});
+    }
+
+    [[nodiscard]] PICO_STATUS setSigGenArbitrary(std::int32_t offsetMicroVolts, std::uint32_t pkToPkMicroVolts, std::uint32_t deltaPhase, std::span<std::int16_t> waveform, std::uint32_t shots, SigGenTrigger trigger) const {
+        if (waveform.size() < SimulatedGenerator::kArbitraryMinLen || waveform.size() > SimulatedGenerator::kArbitraryMaxLen) {
+            return PICO_SIGGEN_WAVEFORM_SETUP_FAILED;
+        }
+        const double frequency = static_cast<double>(deltaPhase) * SimulatedGenerator::kDacHz / (4294967296.0 * static_cast<double>(waveform.size())); // inverse of `sigGenFrequencyToPhase`
+        return setGenerator("setSigGenArbitrary", {.on = true, .type = SignalType::Arbitrary, .frequency = frequency, .offsetVolts = offsetMicroVolts * 1e-6, .pkToPkVolts = pkToPkMicroVolts * 1e-6, .arbitrary = {waveform.begin(), waveform.end()}, .shots = shots, .trigger = trigger, .triggers = {}});
+    }
+
+    [[nodiscard]] PICO_STATUS sigGenFrequencyToPhase(double frequency, std::uint32_t bufferLength, std::uint32_t* phase) const {
+        if (const PICO_STATUS status = call("sigGenFrequencyToPhase"); status != PICO_OK) {
+            return status;
+        }
+        *phase = static_cast<std::uint32_t>(std::llround(frequency * static_cast<double>(bufferLength) * 4294967296.0 / SimulatedGenerator::kDacHz));
+        return PICO_OK;
+    }
+
+    [[nodiscard]] PICO_STATUS sigGenArbitraryMinMaxValues(std::int16_t* minValue, std::int16_t* maxValue, std::uint32_t* minLength, std::uint32_t* maxLength) const {
+        *minValue  = SimulatedGenerator::kArbitraryMin;
+        *maxValue  = SimulatedGenerator::kArbitraryMax;
+        *minLength = static_cast<std::uint32_t>(SimulatedGenerator::kArbitraryMinLen);
+        *maxLength = static_cast<std::uint32_t>(SimulatedGenerator::kArbitraryMaxLen);
+        return call("sigGenArbitraryMinMaxValues");
+    }
+
+    [[nodiscard]] PICO_STATUS sigGenSoftwareControl(std::int16_t /*state*/) const {
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
+        std::scoped_lock lock(device.mutex);
+        if (const PICO_STATUS status = device.enter("sigGenSoftwareControl"); status != PICO_OK) {
+            return status;
+        }
+        device.state.generator.triggers.push_back(secondsSinceEpoch(device.state));
+        return PICO_OK;
+    }
+
     /// a further acquisition on this device gets a simulated device of its own (none: refused, as on hardware)
     [[nodiscard]] std::optional<std::string> unusedSerial() const {
         if (const SimulatedDevice& device = this->device(); device.config.hardwareRoles) {
@@ -308,7 +451,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     [[nodiscard]] PICO_STATUS closeUnit() const {
-        SimulatedDevice&  device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock  lock(device.mutex);
         const PICO_STATUS status = device.enter("closeUnit");
         device.state.open        = false;
@@ -336,14 +483,22 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS maximumValue(std::int16_t* value) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         *value = device.config.maxValue;
         return device.enter("maximumValue");
     }
 
     PICO_STATUS memorySegments(std::uint32_t nSegments, std::int32_t* nMaxSamples) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("memorySegments"); status != PICO_OK) {
             return status;
@@ -357,7 +512,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     [[nodiscard]] PICO_STATUS setNoOfCaptures(std::uint32_t nCaptures) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("setNoOfCaptures"); status != PICO_OK) {
             return status;
@@ -370,21 +529,33 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS getNoOfCaptures(std::uint32_t* nCaptures) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         *nCaptures = completedCaptures(device);
         return device.enter("getNoOfCaptures");
     }
 
     PICO_STATUS getNoOfProcessedCaptures(std::uint32_t* nProcessedCaptures) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         *nProcessedCaptures = completedCaptures(device);
         return device.enter("getNoOfProcessedCaptures");
     }
 
     [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, std::int16_t enabled, CouplingType coupling, RangeType range, float analogOffset) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("setChannel"); status != PICO_OK) {
             return status;
@@ -399,7 +570,11 @@ struct SimulatedPicoscope : TBase {
     PICO_STATUS setDataBuffer(ChannelType channel, std::int16_t* buffer, std::int32_t bufferLength, RatioModeType mode) const { return setDataBuffer(channel, buffer, bufferLength, 0U, mode); }
 
     PICO_STATUS setDataBuffer(ChannelType channel, std::int16_t* buffer, std::int32_t bufferLength, std::uint32_t segmentIndex, RatioModeType /*mode*/) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("setDataBuffer"); status != PICO_OK) {
             return status;
@@ -414,7 +589,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     [[nodiscard]] PICO_STATUS setSimpleTrigger(std::int16_t enable, ChannelType source, std::int16_t threshold, ThresholdDirectionType direction, std::uint32_t delay, std::int16_t autoTriggerMs) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("setSimpleTrigger"); status != PICO_OK) {
             return status;
@@ -424,7 +603,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     [[nodiscard]] PICO_STATUS setDigitalPorts(std::int16_t enabled, std::int16_t digitalPortThreshold) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         device.state.digitalPortsEnabled = enabled != 0;
         device.state.digitalThreshold    = digitalPortThreshold;
@@ -432,7 +615,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     [[nodiscard]] PICO_STATUS setTriggerDigitalPort(unsigned int /*pinNumber*/, TriggerDirection /*direction*/) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("setTriggerDigitalPort"); status != PICO_OK) {
             return status;
@@ -442,7 +629,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     [[nodiscard]] PICO_STATUS driverStop() const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         device.state.streaming = false;
         device.state.armed     = false;
@@ -450,7 +641,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS runStreaming(std::uint32_t* sampleInterval, TimeUnitsType timeUnits, std::uint32_t /*maxPreTriggerSamples*/, std::uint32_t /*maxPostTriggerSamples*/, std::int16_t /*autoStop*/, std::uint32_t /*downSampleRatio*/, RatioModeType /*downSampleRatioMode*/, std::uint32_t overviewBufferSize) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("runStreaming"); status != PICO_OK) {
             return status;
@@ -477,7 +672,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS getStreamingLatestValues(StreamingReadyType ready, void* parameter) const {
-        SimulatedDevice&               device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::unique_lock               lock(device.mutex);
         SimulatedDevice::State&        state  = device.state;
         const SimulatedDevice::Config& config = device.config;
@@ -532,7 +731,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS runBlock(std::int32_t noOfPreTriggerSamples, std::int32_t noOfPostTriggerSamples, std::uint32_t timebase, std::int32_t* timeIndisposed, std::uint32_t /*segmentIndex*/, BlockReadyType ready, void* parameter) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("runBlock"); status != PICO_OK) {
             return status;
@@ -569,7 +772,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS isReady(std::int16_t* ready) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::unique_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("isReady"); status != PICO_OK) {
             return status;
@@ -583,7 +790,11 @@ struct SimulatedPicoscope : TBase {
     }
 
     PICO_STATUS getValuesBulk(std::uint32_t* noOfSamples, std::uint32_t fromSegmentIndex, std::uint32_t toSegmentIndex, std::uint32_t /*downSampleRatio*/, RatioModeType /*downSampleRatioMode*/, std::int16_t* overflow) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         if (const PICO_STATUS status = device.enter("getValuesBulk"); status != PICO_OK) {
             return status;
@@ -626,8 +837,35 @@ private:
 
     [[nodiscard]] SimulatedDevice& device() const { return _device != nullptr ? *_device : simulatedDevice(_openSerial); }
 
+    /// while streaming or armed a waveform change is refused with `PICO_BUSY`; a DC level or the waveform already set is taken (4824A, measured)
+    [[nodiscard]] PICO_STATUS setGenerator(std::string_view name, SimulatedGenerator generator) const {
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
+        std::unique_lock lock(device.mutex);
+        if (const PICO_STATUS status = device.enter(name); status != PICO_OK) {
+            return status;
+        }
+        const SimulatedGenerator& current      = device.state.generator;
+        const bool                sameWaveform = current.on && current.type == generator.type && current.frequency == generator.frequency && current.pkToPkVolts == generator.pkToPkVolts && current.arbitrary == generator.arbitrary;
+        if ((device.state.streaming || device.state.armed) && generator.type != SignalType::DcVoltage && !sameWaveform) {
+            return PICO_BUSY;
+        }
+        if (generator.type == SignalType::Arbitrary) { // loading the waveform takes the driver a while (4824A: a few ms)
+            lock.unlock();
+            std::this_thread::sleep_for(SimulatedGenerator::kUploadDuration);
+            lock.lock();
+        }
+    }
+
     [[nodiscard]] PICO_STATUS call(std::string_view name) const {
-        SimulatedDevice& device = this->device();
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
         std::scoped_lock lock(device.mutex);
         return device.enter(name);
     }
@@ -681,7 +919,9 @@ private:
         const double      rangeVolts = setting == device.state.channels.end() ? 5.0 : rangeInVolts(setting->second.range);
         const double      offset     = setting == device.state.channels.end() ? 0.0 : static_cast<double>(setting->second.analogOffset);
         const std::size_t nChannels  = std::min(TBase::kNAnalogChannels, device.config.modelChannels);
-        const double      counts     = (benchVolts(static_cast<std::size_t>(channel), nChannels, seconds) + offset) / rangeVolts * static_cast<double>(device.config.maxValue);
+        const bool        generated  = device.state.generator.on && (channel == 0 || static_cast<std::size_t>(channel) + 1UZ == nChannels); // the bench wires the generator to the first and last channel
+        const double      volts      = generated ? generatorVolts(device.state.generator, seconds) : benchVolts(static_cast<std::size_t>(channel), nChannels, seconds);
+        const double      counts     = (volts + offset) / rangeVolts * static_cast<double>(device.config.maxValue);
         return static_cast<std::int16_t>(std::clamp(std::lround(counts), -static_cast<long>(device.config.maxValue), static_cast<long>(device.config.maxValue)));
     }
 

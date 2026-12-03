@@ -2,6 +2,7 @@
 #define FAIR_PICOSCOPE_PICOSCOPE3000A_HPP
 
 #include <fair/picoscope/PicoscopeAPI.hpp>
+#include <span>
 
 #include <ps3000aApi.h>
 
@@ -195,6 +196,34 @@ struct Picoscope3000a {
     }
 
     [[nodiscard]] PICO_STATUS driverStop() const { return ps3000aStop(_handle); }
+
+    [[nodiscard]] PICO_STATUS setSigGenBuiltIn(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, SignalType type, double frequency, uint32_t shots, SigGenTrigger trigger) const {
+        const auto waveType = detail::toWaveType(kWaveTypes, type);
+        if (!waveType) {
+            return PICO_INVALID_PARAMETER;
+        }
+        return ps3000aSetSigGenBuiltInV2(_handle, offsetMicroVolts, pkToPkMicroVolts, static_cast<int16_t>(*waveType), frequency, frequency, 0., 0., PS3000A_UP, PS3000A_ES_OFF, shots, 0U, PS3000A_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS3000A_SIGGEN_SOFT_TRIG : PS3000A_SIGGEN_NONE, 0);
+    }
+
+    [[nodiscard]] PICO_STATUS setSigGenArbitrary(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, uint32_t deltaPhase, std::span<int16_t> waveform, uint32_t shots, SigGenTrigger trigger) const { return ps3000aSetSigGenArbitrary(_handle, offsetMicroVolts, pkToPkMicroVolts, deltaPhase, deltaPhase, 0U, 0U, waveform.data(), static_cast<int32_t>(waveform.size()), PS3000A_UP, PS3000A_ES_OFF, PS3000A_SINGLE, shots, 0U, PS3000A_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS3000A_SIGGEN_SOFT_TRIG : PS3000A_SIGGEN_NONE, 0); }
+
+    [[nodiscard]] PICO_STATUS sigGenFrequencyToPhase(double frequency, uint32_t bufferLength, uint32_t* phase) const { return ps3000aSigGenFrequencyToPhase(_handle, frequency, PS3000A_SINGLE, bufferLength, phase); }
+
+    [[nodiscard]] PICO_STATUS sigGenArbitraryMinMaxValues(int16_t* minValue, int16_t* maxValue, uint32_t* minLength, uint32_t* maxLength) const { return ps3000aSigGenArbitraryMinMaxValues(_handle, minValue, maxValue, minLength, maxLength); }
+
+    [[nodiscard]] PICO_STATUS sigGenSoftwareControl(int16_t state) const { return ps3000aSigGenSoftwareControl(_handle, state); }
+
+    static constexpr std::array<std::pair<SignalType, PS3000A_WAVE_TYPE>, 9> kWaveTypes{{
+        {SignalType::Sine, PS3000A_SINE},
+        {SignalType::Square, PS3000A_SQUARE},
+        {SignalType::Triangle, PS3000A_TRIANGLE},
+        {SignalType::RampUp, PS3000A_RAMP_UP},
+        {SignalType::RampDown, PS3000A_RAMP_DOWN},
+        {SignalType::Sinc, PS3000A_SINC},
+        {SignalType::Gaussian, PS3000A_GAUSSIAN},
+        {SignalType::HalfSine, PS3000A_HALF_SINE},
+        {SignalType::DcVoltage, PS3000A_DC_VOLTAGE},
+    }};
 
     PICO_STATUS runBlock(int32_t noOfPreTriggerSamples, int32_t noOfPostTriggerSamples, uint32_t timebase, int32_t* timeIndisposed, uint32_t segmentIndex, BlockReadyType ready, void* param) const { return ps3000aRunBlock(_handle, noOfPreTriggerSamples, noOfPostTriggerSamples, timebase, /* oversample, not used*/ 0, timeIndisposed, segmentIndex, ready, param); }
 
