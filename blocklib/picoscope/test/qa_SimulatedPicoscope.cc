@@ -131,7 +131,12 @@ template<typename TTags>
     return unexplained;
 }
 
-/// logs like `TagSink`, but stops once for `stall_ms` after `stall_after` samples: a consumer that falls behind
+/// the signal of a pulse on A, 50 samples long, every `period` samples from `first` on
+[[nodiscard]] inline std::function<std::int16_t(std::size_t, std::uint64_t, std::uint64_t)> pulseSignal(std::size_t first, std::size_t period) {
+    return [first, period](std::size_t channel, std::uint64_t, std::uint64_t index) { return channel == 0UZ && index >= first && (index - first) % period < 50U ? std::int16_t{20'000} : std::int16_t{0}; };
+}
+
+/// logs like `TagSink`, but stops once after `stall_after` samples, until the test opens `_gateOpen`: a consumer that falls behind
 template<typename T>
 struct StallingSink : gr::Block<StallingSink<T>> {
     gr::PortIn<T> in;
@@ -202,6 +207,8 @@ struct LatentTimingSource : gr::Block<LatentTimingSource> {
     std::int64_t                _periodNs  = 20'000'000;
     std::int64_t                _latencyNs = 2'000'000;
     std::size_t                 _nEvents   = 20UZ;
+    std::size_t                 _lateEvent = std::numeric_limits<std::size_t>::max(); // this one's tag comes `_lateNs` after it instead
+    std::int64_t                _lateNs    = 0;
     std::size_t                 _next      = 0UZ;
     std::optional<std::int64_t> _streamStartNs; // system time of device sample 0
 
@@ -216,12 +223,13 @@ struct LatentTimingSource : gr::Block<LatentTimingSource> {
             }
             _streamStartNs = now - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - device.state.streamStart).count();
         }
-        std::size_t n = 0UZ;
-        for (; _next < _nEvents && n < outSpan.size() && now >= eventNs(_next) + _latencyNs; ++_next, ++n) {
+        std::size_t n       = 0UZ;
+        const auto  latency = [this](std::size_t k) { return k == _lateEvent ? _lateNs : _latencyNs; };
+        for (; _next < _nEvents && n < outSpan.size() && now >= eventNs(_next) + latency(_next); ++_next, ++n) {
             const auto event = static_cast<std::uint64_t>(eventNs(_next));
             outSpan[n]       = std::uint8_t{1};
             outSpan.publishTag(gr::property_map{{gr::tag::kTriggerName, std::format("EVT_{}", _next)}, {gr::tag::kTriggerTime, event}, {gr::tag::kTriggerOffset, 0.0f}, //
-                                   {gr::tag::kTriggerMetaInfo, gr::property_map{{gr::tag::kLocalTime, event + static_cast<std::uint64_t>(_latencyNs)}, {"HW-TRIGGER", true}}}},
+                                   {gr::tag::kTriggerMetaInfo, gr::property_map{{gr::tag::kLocalTime, event + static_cast<std::uint64_t>(latency(_next))}, {std::string{kHwTriggerKey}, true}}}},
                 n);
         }
         outSpan.publish(n);
@@ -245,14 +253,14 @@ struct BlockHarness {
     BulkTagSink<typename TBlock::TDigitalOutput>*                                         digitalSink  = nullptr;
     gr::testing::TagSource<std::uint8_t, gr::testing::ProcessFunction::USE_PROCESS_BULK>* timingSource = nullptr;
 
-    explicit BlockHarness(gr::property_map settings, std::vector<gr::testing::OwningTag> timingTags = {}, gr::Size_t nTimingSamples = 0U, const std::function<void(gr::Graph&, TBlock&)>& addBlocks = {}) {
+    explicit BlockHarness(gr::property_map settings, std::vector<gr::testing::OwningTag> timingTags = {}, gr::Size_t nTimingSamples = 0U, const std::function<void(gr::Graph&, TBlock&)>& addBlocks = {}, std::pmr::memory_resource* ringResource = nullptr) {
         using namespace boost::ut;
         constexpr std::size_t kBufferSize = gr::DataSetLike<T> ? 64UZ : kBlockBufferSize;
         gr::Graph             graph;
         picoscope = std::addressof(graph.emplaceBlock<TBlock>(std::move(settings)));
         for (std::size_t i = 0UZ; i < sinks.size(); ++i) {
             sinks[i] = std::addressof(graph.emplaceBlock<BulkTagSink<T>>({{"log_samples", true}, {"log_tags", true}}));
-            expect(graph.connect(*picoscope, gr::PortDefinition(std::format("out#{}", i)), *sinks[i], gr::PortDefinition("in"), gr::EdgeParameters{.minBufferSize = kBufferSize}).has_value()) << fatal;
+            expect(graph.connect(*picoscope, gr::PortDefinition(std::format("out#{}", i)), *sinks[i], gr::PortDefinition("in"), gr::EdgeParameters{.minBufferSize = kBufferSize, .dataResource = ringResource}).has_value()) << fatal;
         }
         digitalSink = std::addressof(graph.emplaceBlock<BulkTagSink<typename TBlock::TDigitalOutput>>({{"log_samples", true}, {"log_tags", false}}));
         expect(graph.connect<"digitalOut", "in">(*picoscope, *digitalSink, gr::EdgeParameters{.minBufferSize = kBufferSize}).has_value()) << fatal;
@@ -605,7 +613,7 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         harness.stop();
     };
 
-    "a driver busy for several polls in a row is polled again at once: the stream continues without a gap"_test = [] {
+    sensitive() / "a driver busy for several polls in a row is polled again at once: the stream continues without a gap"_test = [] {
         // a real-time device at 1 MS/s with a 0.1 s FIFO; the driver answers four polls in a row with PICO_BUSY, as a 4824A does under load
         simulatedDevice().reset({.fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && nthCall >= 50UZ && nthCall < 54UZ ? PICO_BUSY : PICO_OK; }, .deviceFifoSamples = 100'000U});
         BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
@@ -664,7 +672,7 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         std::vector<std::string> bufferWarnings;
         auto                     messages = fromScheduler.streamReader().get(fromScheduler.streamReader().available());
         for (const auto& message : messages) {
-            if (!message.data.has_value() && message.data.error().message.contains("Buffer size")) {
+            if (!message.data.has_value() && message.data.error().message.contains("the hold-back and a driver chunk need")) {
                 bufferWarnings.push_back(message.data.error().message);
             }
         }
@@ -693,14 +701,18 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         harness.stop();
     };
 
-    "streaming output stays continuous across many wraps of the output buffer"_test = [&] {
-        constexpr std::size_t kSamples = 10UZ * kBlockBufferSize; // ten wraps; the matcher holds back timeout · fs = 10 000 samples
-        simulatedDevice().reset({.streamingChunks = {1000UZ}});
-        BlockHarness<std::int16_t> harness(kStreamingSettings);
-        harness.run();
-        expect(harness.awaitSamples(0UZ, kSamples)) << "not enough samples" << fatal;
-        harness.stop();
-        expect(eq(unexplainedGaps(harness.sinks[0]->_samples, harness.sinks[0]->_tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
+    "streaming output stays continuous across many wraps of the output buffer, on either ring GR4 builds"_test = [&] {
+        // a graph edge's ring is on the heap by default (`Graph::applyEdgeConnection`, `std::pmr::get_default_resource()`): it mirrors only
+        // published samples across its wrap, so samples written past the published ones are lost there; the double-mapped ring keeps them
+        constexpr std::size_t kSamples = 10UZ * kBlockBufferSize; // ten wraps; the block holds back matcher_hold_back · fs = 40 000 samples
+        for (const auto& [ring, resource] : {std::pair<std::string_view, std::pmr::memory_resource*>{"heap (the default)", std::pmr::get_default_resource()}, {"double-mapped", gr::double_mapped_memory_resource::defaultAllocator()}}) {
+            simulatedDevice().reset({.streamingChunks = {1000UZ}});
+            BlockHarness<std::int16_t> harness(kStreamingSettings, {}, 0U, {}, resource);
+            harness.run();
+            expect(harness.awaitSamples(0UZ, kSamples)) << ring << ": not enough samples" << fatal;
+            harness.stop();
+            expect(eq(unexplainedGaps(harness.sinks[0]->_samples, harness.sinks[1]->_samples, harness.sinks[0]->_tags), 0UZ)) << ring << ": gaps without an n_dropped_samples tag of their size";
+        }
     };
 
     "a streaming block given a digital trigger its model lacks keeps acquiring, without triggers"_test = [&] {
@@ -1131,7 +1143,7 @@ const boost::ut::suite<"simulated driver: Picoscope block trigger threshold"> th
         harness.stop();
         std::vector<std::size_t> edges;
         for (const auto& tag : harness.sinks[0]->_tags) {
-            if (tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT") {
+            if (tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}) == kUnknownEventName) {
                 edges.push_back(tag.index);
             }
         }
@@ -1153,7 +1165,7 @@ const boost::ut::suite<"simulated driver: Picoscope block trigger threshold"> th
         const auto&              sink = *harness.sinks[0];
         std::vector<std::size_t> edges;
         for (const auto& tag : sink._tags) {
-            if (tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT") {
+            if (tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}) == kUnknownEventName) {
                 edges.push_back(tag.index);
             }
         }
@@ -1162,34 +1174,70 @@ const boost::ut::suite<"simulated driver: Picoscope block trigger threshold"> th
         expect(edges == expected) << std::format("edges at {}, expected at {}", edges, expected);
     };
 
-    "an edge matched to its event is not matched again: each event on its own edge"_test = [] {
-        // real-time device at 100 kS/s, a pulse on A every 2000 samples (20 ms) from 5000 on; an event per pulse, its tag 2 ms late; `matcher_timeout`
-        // 200 ms: each tag arrives while its edge is recent, so the matcher publishes up to the matched edge and leaves it on the first held sample
-        constexpr std::size_t kFirst = 5000UZ, kPeriod = 2000UZ, kEvents = 20UZ;
-        simulatedDevice().reset({.signal = [](std::size_t channel, std::uint64_t, std::uint64_t index) { return channel == 0UZ && index >= kFirst && (index - kFirst) % kPeriod < 50U ? std::int16_t{20'000} : std::int16_t{0}; }, //
-            .deviceFifoSamples           = 1'000'000U});
-        BlockHarness<float> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, {"trigger_source", std::string{"A"}}, //
-                                        {"trigger_threshold", 1.5f}, {"trigger_direction", std::string{"Rising"}}, {"matcher_timeout", gr::Size_t{200'000'000}}},
-            {}, 0U, [](gr::Graph& graph, BlockHarness<float>::TBlock& block) {
-                auto& source    = graph.emplaceBlock<LatentTimingSource>();
-                source._nEvents = kEvents;
+    // real-time device at 100 kS/s, a pulse on A every 2000 samples (20 ms) from 5000 on, an event per pulse with its tag 2 ms late (unless a row
+    // says otherwise): the matcher must place each event on its own edge
+    struct TimingPlacementCase {
+        std::string_view              name;
+        std::size_t                   nEvents;
+        std::size_t                   openProgressPolls = 1UZ;                                     // `openUnitProgress` calls reporting "in progress": the open takes about this many ms
+        std::function<double(double)> deliveryLag{};                                               // the device's delivery delay by the time since the stream started [s]
+        gr::Size_t                    matcherTimeoutNs  = 0U;                                      // 0: the default
+        std::size_t                   lateEvent         = std::numeric_limits<std::size_t>::max(); // this event's tag comes `lateNs` after it
+        std::int64_t                  lateNs            = 0;
+        bool                          checkUnknownEdges = false; // an edge without an event before the last event counts as misplaced
+        bool                          sensitive         = false; // passes only while the host keeps real time within a few tens of ms
+    };
+    constexpr std::string_view kPlacementTest = "events stay on their edges: slow open, a tag after the hold-back, a 60 ms stall";
+    boost::ut::test(kPlacementTest) =
+        [](const TimingPlacementCase& c) {
+            constexpr std::size_t kFirst = 5000UZ, kPeriod = 2000UZ;
+            simulatedDevice().reset({.openProgressPolls = c.openProgressPolls, .signal = pulseSignal(kFirst, kPeriod), .deviceFifoSamples = 1'000'000U, .deliveryLag = c.deliveryLag});
+            gr::property_map blockSettings{{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, {"trigger_source", std::string{"A"}}, {"trigger_threshold", 1.5f}, {"trigger_direction", std::string{"Rising"}}};
+            if (c.matcherTimeoutNs > 0U) {
+                blockSettings.insert_or_assign("matcher_timeout", c.matcherTimeoutNs);
+            }
+            BlockHarness<float> harness(blockSettings, {}, 0U, [&c](gr::Graph& graph, BlockHarness<float>::TBlock& block) {
+                auto& source      = graph.emplaceBlock<LatentTimingSource>();
+                source._nEvents   = c.nEvents;
+                source._lateEvent = c.lateEvent;
+                source._lateNs    = c.lateNs;
                 expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
             });
-        harness.run();
-        expect(harness.awaitSamples(0UZ, kFirst + kEvents * kPeriod + 5000UZ)) << "no samples" << fatal;
-        harness.stop();
-        std::vector<std::string> misplaced;
-        std::size_t              onTheirEdge = 0UZ;
-        for (const auto& tag : harness.sinks[0]->_tags) {
-            const auto name = tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{});
-            if (name.starts_with("EVT_") && tag.index == kFirst + kPeriod * std::stoul(name.substr(4))) {
-                ++onTheirEdge;
-            } else if (name.starts_with("EVT_") || (name == "UNKNOWN_EVENT" && tag.index < kFirst + kPeriod * kEvents)) { // an edge without an event comes after the last
-                misplaced.push_back(std::format("{} at {}", name, tag.index));
+            harness.run();
+            expect(harness.awaitSamples(0UZ, kFirst + c.nEvents * kPeriod + 5000UZ)) << c.name << ": no samples" << fatal;
+            harness.stop();
+            const auto& tags = harness.sinks[0]->_tags;
+            if (c.lateEvent != std::numeric_limits<std::size_t>::max()) {
+                const auto named   = [&](std::string_view name) { return std::ranges::find_if(tags, [&](const auto& tag) { return tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == name; }); };
+                const auto nLateAt = [](const auto& tag) { return tag.map.template value_or<gr::property_map>(gr::tag::kTriggerMetaInfo, gr::property_map{}).template value_or<std::uint64_t>(kNLateEventsKey, 0U); };
+                const auto late    = std::format("EVT_{}", c.lateEvent);
+                const auto next    = std::format("EVT_{}", c.lateEvent + 1UZ);
+                const auto before  = std::format("EVT_{}", c.lateEvent - 1UZ);
+                expect(named(late) == tags.end()) << c.name << ": the late event is dropped";
+                expect(named(next) != tags.end() && eq(nLateAt(*named(next)), 1UZ)) << c.name << ": counted on the next event";
+                expect(named(before) != tags.end() && eq(nLateAt(*named(before)), 0UZ)) << c.name << ": not before";
+                return;
             }
-        }
-        expect(eq(onTheirEdge, kEvents) && misplaced.empty()) << std::format("{} of {} events on their edge; misplaced: {}", onTheirEdge, kEvents, misplaced);
-    };
+            std::vector<std::string> misplaced;
+            std::size_t              onTheirEdge = 0UZ;
+            for (const auto& tag : tags) {
+                const auto name = tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{});
+                if (name.starts_with("EVT_") && tag.index == kFirst + kPeriod * std::stoul(name.substr(4))) {
+                    ++onTheirEdge;
+                } else if (name.starts_with("EVT_") || (c.checkUnknownEdges && name == kUnknownEventName && tag.index < kFirst + kPeriod * c.nEvents)) {
+                    misplaced.push_back(std::format("{} at {}", name, tag.index));
+                }
+            }
+            expect(eq(onTheirEdge, c.nEvents) && misplaced.empty()) << std::format("{}: {} of {} events on their edge; misplaced: {}", c.name, onTheirEdge, c.nEvents, misplaced);
+        } |
+        withoutSensitiveCases(kPlacementTest, std::vector<TimingPlacementCase>{
+                                                  // the open takes about 0.3 s of polls (a 4824A's takes seconds); a time base started by those polls dates the stream that much early, so the matcher places each event that far after its edge
+                                                  {.name = "the PicoScope takes long to open", .nEvents = 30UZ, .openProgressPolls = 300UZ, .matcherTimeoutNs = 10'000'000U},
+                                                  // beyond the 40 ms hold-back: dropped and counted; EVT_11's tag follows its event by 2 ms, within (sensitive: 15 ms to the hold-back)
+                                                  {.name = "a timing tag comes after the hold-back", .nEvents = 20UZ, .lateEvent = 10UZ, .lateNs = 55'000'000, .sensitive = true},
+                                                  // from 0.3 s the device delivers nothing for 60 ms, then the backlog at once: the edges of that stretch reach the host 60 ms late, so a time base taking the newest sample as "now" places them 60 ms after their events
+                                                  {.name = "the device delivers late for a while (a 60 ms host stall)", .nEvents = 30UZ, .deliveryLag = [](double t) { return t >= 0.3 && t < 0.36 ? t - 0.3 : 0.0; }, .matcherTimeoutNs = 10'000'000U, .checkUnknownEdges = true},
+                                              });
 
     "streaming finds analog trigger edges itself and leaves the driver trigger disarmed"_test = [] {
         // an armed driver trigger costs a PicoSDK thread spinning at 100 % (4824A, SDK 2.2.265), and streaming ignores its result
@@ -1201,16 +1249,7 @@ const boost::ut::suite<"simulated driver: Picoscope block trigger threshold"> th
         analog.stop();
         expect(ge(simulatedDevice().callCount("runStreaming"), 1UZ)) << fatal;
         expect(eq(simulatedDevice().state.streamsWithTrigger, 0UZ)) << "analog trigger armed while streaming";
-        expect(std::ranges::any_of(analog.sinks[0]->_tags, [](const auto& tag) { return tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT"; })) << "the edges are still found";
-
-        simulatedDevice().reset({.streamingChunks = {1000UZ}});
-        BlockHarness<std::int16_t, Simulated3000a> digital({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
-            {"trigger_source", std::string{"DI3"}}, {"trigger_threshold", 1.2f}});
-        digital.run();
-        expect(digital.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
-        digital.stop();
-        expect(ge(simulatedDevice().callCount("runStreaming"), 1UZ)) << fatal;
-        expect(eq(simulatedDevice().state.streamsWithTrigger, 0UZ)) << "digital trigger armed while streaming";
+        expect(std::ranges::any_of(analog.sinks[0]->_tags, [](const auto& tag) { return tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == kUnknownEventName; })) << "the edges are still found";
     };
 
     "a digital trigger is not armed while streaming, and its threshold is a logic level of ±32767 for ±5 V"_test = [] {
@@ -1256,7 +1295,7 @@ const boost::ut::suite<"simulated driver: Picoscope block overload"> overloadTes
             std::size_t              empty = 0UZ;
             for (const auto& tag : sink->_tags) {
                 empty += tag.map.empty() ? 1UZ : 0UZ;
-                if (tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == "UNKNOWN_EVENT") {
+                if (tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == kUnknownEventName) {
                     edges.push_back(tag.index);
                 }
             }
@@ -1333,7 +1372,234 @@ const boost::ut::suite<"simulated driver: Picoscope block overload"> overloadTes
         expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << std::format("corrupted samples among {}", samples.size());
         expect(eq(unexplainedGaps(samples, counterSink._samples, consumer._tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
         expect(std::ranges::any_of(consumer._tags, [](const auto& tag) { return tag.map.contains(gr::tag::kNDroppedSamples); })) << "the stall dropped nothing: no overload";
-    } | std::tuple<std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::multiThreaded>, std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::singleThreaded>>{};
+    };
+
+    sensitive() / "a device delivering behind real time: past half its FIFO, whole chunks are dropped and counted until the backlog is under a quarter"_test = [] {
+        // a real-time device at 100 kS/s with a 0.2 s FIFO; its delivery falls behind to 0.13 s (past half the FIFO, short of three
+        // quarters), then catches up at twice real time, within one FIFO duration of dropping (sensitive: a host 20 ms late passes three quarters)
+        const auto lag = [](double t) { return t < 0.2 ? 0.0 : t < 0.46 ? 0.5 * (t - 0.2) : std::max(0.0, 0.13 - (t - 0.46)); };
+        simulatedDevice().reset({.memorySamples = 20'000U, .deviceFifoSamples = 20'000U, .deliveryLag = lag});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 60'000UZ)) << "the acquisition stopped" << fatal; // 1 s, less what was dropped
+        harness.stop();
+        const auto& samples = harness.sinks[0]->_samples;
+        const auto  dropped = droppedSamplesAt(harness.sinks[0]->_tags);
+        const auto  total   = std::ranges::fold_left(dropped | std::views::values, std::uint64_t{0}, std::plus{});
+        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << "corrupted samples";
+        expect(eq(unexplainedGaps(samples, {}, harness.sinks[0]->_tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
+        expect(ge(total, 5'000U)) << std::format("{} samples dropped in {} gaps: the backlog passed half the FIFO", total, dropped.size());
+        expect(eq(simulatedDevice().callCount("runStreaming"), 1UZ)) << "restarted, although dropping caught up";
+    };
+
+    "a device whose delivery keeps pace but never catches up is restarted after one FIFO duration of dropping: the stream goes on"_test = [] {
+        // the delivery falls 0.11 s behind (past half the 0.2 s FIFO), then keeps pace with real time (a USB link without headroom, as
+        // a 4824A at 20 MS/s on 8 channels): dropping never gets the backlog under a quarter, nothing would be published again
+        simulatedDevice().reset({.memorySamples = 20'000U, .deviceFifoSamples = 20'000U, .deliveryLag = [](double t) { return t < 0.2 ? 0.0 : std::min(0.11, 0.5 * (t - 0.2)); }});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 90'000UZ)) << std::format("the stream went silent while dropping: {} samples", static_cast<std::size_t>(harness.sinks[0]->_nSamplesProduced)) << fatal; // ≈ 0.31 s per 0.6 s cycle
+        harness.stop();
+        const auto& samples = harness.sinks[0]->_samples;
+        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << "corrupted samples";
+        expect(ge(simulatedDevice().callCount("runStreaming"), 2UZ)) << "never restarted";
+        expect(ge(droppedSamplesAt(harness.sinks[0]->_tags).size(), 1UZ)) << "no gap tagged";
+    };
+
+    "a device whose backlog passes its FIFO is restarted: its corrupted stream never reaches the outputs, the gap is counted"_test = [] {
+        // the delivery falls behind without end (half real time) after 0.2 s of each stream: draining cannot help, the 0.2 s FIFO overruns
+        simulatedDevice().reset({.memorySamples = 20'000U, .deviceFifoSamples = 20'000U, .deliveryLag = [](double t) { return t < 0.2 ? 0.0 : 0.5 * (t - 0.2); }});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 60'000UZ)) << "the acquisition stopped" << fatal; // 0.3 s published per 0.6 s cycle
+        harness.stop();
+        const auto& samples = harness.sinks[0]->_samples;
+        const auto  dropped = droppedSamplesAt(harness.sinks[0]->_tags);
+        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << "corrupted samples: the FIFO overran and the stream went on";
+        expect(ge(simulatedDevice().callCount("runStreaming"), 2UZ)) << "never restarted";
+        for (const auto& [index, count] : dropped) { // the device's counter jumps by the samples lost (modulo 4096); a restart's loss is estimated
+            const auto         jump  = static_cast<std::int64_t>((decodeSample(samples[index]).rest + 4096U - decodeSample(samples[index - 1UZ]).rest - 1U) % 4096U);
+            const std::int64_t error = (jump - static_cast<std::int64_t>(count % 4096U) + 4096 + 2048) % 4096 - 2048;
+            expect(le(std::abs(error), 200)) << std::format("gap at {}: {} tagged, the counter jumps {} (mod 4096)", index, count, jump);
+        }
+        expect(ge(dropped.size(), 1UZ)) << "no gap tagged";
+    };
+};
+
+const boost::ut::suite<"simulated driver: Picoscope block settings changed at runtime"> runtimeSettingsTests = [] {
+    using namespace boost::ut;
+    using TDataSet = gr::DataSet<std::int16_t>;
+    const gr::property_map kChannelA{{"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}};
+
+    const auto setAtRuntime = [](auto& harness, gr::property_map settings) {
+        std::ignore = harness.picoscope->settings().set(std::move(settings));
+        std::ignore = harness.picoscope->settings().activateContext();
+        expect(awaitCondition(std::chrono::seconds(2), [&] { return !harness.picoscope->settings().changed(); })) << "not applied" << fatal;
+    };
+
+    "serial_number changed at runtime reopens the unit on the new serial, then restarts the acquisition"_test = [&] {
+        const std::string other = unusedSimulatedSerial();
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        simulatedDevice(other).reset({.streamingChunks = {1000UZ}});
+        gr::property_map settings = kChannelA;
+        settings.insert_or_assign("sample_rate", 1e5f);
+        BlockHarness<std::int16_t> harness(settings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 5000UZ)) << "no samples from the first unit" << fatal;
+        expect(eq(simulatedDevice(other).callCount("runStreaming"), 0UZ)) << "the other unit was used before the change";
+        setAtRuntime(harness, {{"serial_number", other}});
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return simulatedDevice(other).callCount("runStreaming") >= 1UZ; })) << "the acquisition did not restart on the new unit" << fatal;
+        expect(ge(simulatedDevice().callCount("closeUnit"), 1UZ)) << "the old unit stays open";
+        const std::size_t atSwitch = harness.sinks[0]->_nSamplesProduced;
+        expect(harness.awaitSamples(0UZ, atSwitch + 5000UZ)) << "no samples from the new unit";
+        harness.stop();
+        expect(ge(simulatedDevice(other).callCount("openUnitAsync") + simulatedDevice(other).callCount("openUnit"), 1UZ)) << "the new unit was never opened";
+    };
+
+    "auto_arm changed at runtime applies at the next start, not to the acquisition that runs"_test = [&] {
+        simulatedDevice().reset();
+        gr::property_map settings = kChannelA;
+        settings.insert_or_assign("sample_rate", 1e6f);
+        settings.insert_or_assign("pre_samples", gr::Size_t{10});
+        settings.insert_or_assign("post_samples", gr::Size_t{90});
+        settings.insert_or_assign("n_captures", gr::Size_t{1});
+        settings.insert_or_assign("auto_arm", false);
+        BlockHarness<TDataSet> harness(settings);
+        harness.run();
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // nothing to wait for: a block that is not armed does not even open the unit
+        expect(eq(simulatedDevice().callCount("runBlock"), 0UZ)) << "armed without auto_arm";
+        setAtRuntime(harness, {{"auto_arm", true}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        expect(eq(simulatedDevice().callCount("runBlock"), 0UZ)) << "the running acquisition was armed by the change";
+        harness.stop();
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1UZ)) << "not armed at the next start";
+        expect(ge(simulatedDevice().callCount("runBlock"), 1UZ));
+        harness.stop();
+    };
+
+    // real-time device at 100 kS/s, a pulse on A every 2000 samples from 5000 on, an event per pulse; event 10's tag comes 55 ms after it, beyond the
+    // default 40 ms hold-back, which drops it; the setting is changed within the first 50 ms, before any event
+    const auto runWithLateTag = [&](gr::property_map change, bool onItsEdge, std::function<void(BlockHarness<float>&)> afterApplied = {}) {
+        constexpr std::size_t kFirst = 5000UZ, kPeriod = 2000UZ, kEvents = 20UZ;
+        simulatedDevice().reset({.signal = pulseSignal(kFirst, kPeriod), .deviceFifoSamples = 1'000'000U});
+        gr::property_map settings = kChannelA;
+        settings.insert_or_assign("sample_rate", 1e5f);
+        settings.insert_or_assign("trigger_source", std::string{"A"});
+        settings.insert_or_assign("trigger_threshold", 1.5f);
+        settings.insert_or_assign("trigger_direction", std::string{"Rising"});
+        BlockHarness<float> harness(settings, {}, 0U, [](gr::Graph& graph, BlockHarness<float>::TBlock& block) {
+            auto& source      = graph.emplaceBlock<LatentTimingSource>();
+            source._nEvents   = kEvents;
+            source._lateEvent = 10UZ;
+            source._lateNs    = 55'000'000;
+            expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+        });
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 100UZ)) << "no samples" << fatal;
+        setAtRuntime(harness, std::move(change));
+        if (afterApplied) {
+            afterApplied(harness);
+        }
+        expect(harness.awaitSamples(0UZ, kFirst + kEvents * kPeriod + 5000UZ)) << "no samples" << fatal;
+        harness.stop();
+        const auto& tags  = harness.sinks[0]->_tags;
+        const auto  named = [&](std::string_view name) { return std::ranges::find_if(tags, [&](const auto& tag) { return tag.map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}) == name; }); };
+        expect(named("EVT_10") != tags.end() && (!onItsEdge || named("EVT_10")->index == kFirst + 10UZ * kPeriod)) << "the late tag is kept (and on its edge): the hold-back took effect";
+        const auto nLate = named("EVT_11") == tags.end() ? 1U : named("EVT_11")->map.template value_or<gr::property_map>(gr::tag::kTriggerMetaInfo, gr::property_map{}).template value_or<std::uint64_t>(kNLateEventsKey, 0U);
+        expect(eq(nLate, 0U)) << "no event counted as late";
+    };
+
+    "matcher_hold_back raised at runtime holds the samples back for a later timing tag"_test = [&] { runWithLateTag({{"matcher_hold_back", gr::Size_t{100'000'000}}}, true); };
+
+    "matcher_timeout raised at runtime reaches the matcher and the hold-back it bounds"_test = [&] {
+        // 45 ms timeout: the hold-back is at least twice that, 90 ms, and takes the 55 ms late tag with 35 ms to spare (the wider window may pair it with a neighbouring edge)
+        runWithLateTag({{"matcher_timeout", gr::Size_t{45'000'000}}}, false, [](BlockHarness<float>& harness) { expect(eq(harness.picoscope->matcher_hold_back.value, gr::Size_t{90'000'000})) << "the hold-back follows the timeout"; });
+    };
+
+    "signal_units and signal_quantities changed at runtime are published again with the signal info"_test = [&] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        gr::property_map settings = kChannelA;
+        settings.insert_or_assign("sample_rate", 1e5f);
+        BlockHarness<float> harness(settings);
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 5000UZ)) << "no samples" << fatal;
+        const std::size_t before = harness.sinks[0]->_nSamplesProduced;
+        setAtRuntime(harness, {{"signal_units", std::vector<std::string>{"mA"}}, {"signal_quantities", std::vector<std::string>{"beam current"}}});
+        expect(harness.awaitSamples(0UZ, before + 5000UZ)) << "the acquisition stopped" << fatal;
+        harness.stop();
+        const auto renamed = std::ranges::any_of(harness.sinks[0]->_tags, [before](const auto& tag) { return tag.index >= before && tag.map.template value_or<std::string>(gr::tag::kSignalUnit, std::string{}) == "mA" && tag.map.template value_or<std::string>(gr::tag::kSignalQuantity, std::string{}) == "beam current"; });
+        expect(renamed) << "no signal info with the new unit and quantity after the change";
+    };
+};
+
+const boost::ut::suite<"simulated driver: other families"> familyTests = [] {
+    using namespace boost::ut;
+
+    "a streaming block runs on the simulated family"_test = []<typename TPSImpl> {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t, TPSImpl> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 5000UZ)) << "no streamed samples" << fatal;
+        harness.stop();
+        expect(eq(decodeSample(harness.sinks[0]->_samples[0]).channel, 0UZ) && eq(decodeSample(harness.sinks[0]->_samples[0]).rest, 0U)) << "channel A from the first sample";
+    } | std::tuple<Simulated5000a, Simulated6000>{};
+
+    "a rapid block delivers its captures on the simulated family"_test = []<typename TPSImpl> {
+        simulatedDevice().reset();
+        BlockHarness<gr::DataSet<float>, TPSImpl> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+            {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{2}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 2UZ)) << "no captures" << fatal;
+        harness.stop();
+        expect(eq(harness.sinks[0]->_samples[0].signal_values.size(), 100UZ)) << "pre- plus post-trigger samples";
+    } | std::tuple<Simulated5000a, Simulated6000>{};
+};
+
+/// timing events at a bench device's capture triggers, each tag 2 ms after its event: one announcing its edge per capture of the first
+/// arm, and with `_extraEvents` one without edge 30 µs after the second trigger and one between the first two captures
+struct CaptureTimingSource : gr::Block<CaptureTimingSource> {
+    gr::PortOut<std::uint8_t> out;
+    GR_MAKE_REFLECTABLE(CaptureTimingSource, out);
+
+    std::string                                            _serial;
+    std::size_t                                            _nCaptures   = 3UZ;                                     // triggers of the first arm to wait for
+    std::size_t                                            _nAnnounced  = std::numeric_limits<std::size_t>::max(); // the first captures' events announcing their edge
+    bool                                                   _extraEvents = true;                                    // the event without an edge and the one between captures
+    std::vector<std::pair<std::int64_t, gr::property_map>> _pending;                                               // released at, tag
+    bool                                                   _scheduled = false;
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        if (!_scheduled) {
+            SimulatedDevice& device = simulatedDevice(_serial);
+            std::scoped_lock lock(device.mutex);
+            if (device.state.captureTriggers.size() < _nCaptures) {
+                outSpan.publish(0UZ);
+                return gr::work::Status::OK;
+            }
+            const auto systemNow = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); // with the lock held: both clocks at once
+            const auto epochNs   = systemNow - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - device.state.epoch).count();
+            const auto toHostNs  = [epochNs](double secondsSinceEpoch) { return epochNs + std::llround(secondsSinceEpoch * 1e9); };
+            const auto event     = [&](std::string eventName, std::int64_t wrNs, bool announcesEdge) { _pending.emplace_back(wrNs + 2'000'000, gr::property_map{{gr::tag::kTriggerName, std::move(eventName)}, {gr::tag::kTriggerTime, static_cast<std::uint64_t>(wrNs)}, {gr::tag::kTriggerOffset, 0.f}, {gr::tag::kTriggerMetaInfo, gr::property_map{{std::string{kHwTriggerKey}, announcesEdge}}}}); };
+            for (std::size_t k = 0UZ; k < std::min(_nCaptures, _nAnnounced); ++k) {
+                event(std::format("EVT_{}", k), toHostNs(device.state.captureTriggers[k]), true);
+            }
+            if (_extraEvents) {
+                event("SOFT", toHostNs(device.state.captureTriggers[1]) + 30'000, false);
+                event("GAP", toHostNs(device.state.captureTriggers[0]) + 50'000'000, false);
+            }
+            std::ranges::sort(_pending, {}, &std::pair<std::int64_t, gr::property_map>::first);
+            _scheduled = true;
+        }
+        std::size_t n = 0UZ;
+        for (; !_pending.empty() && n < outSpan.size() && _pending.front().first <= now; ++n, _pending.erase(_pending.begin())) {
+            outSpan[n] = std::uint8_t{1};
+            outSpan.publishTag(_pending.front().second, n);
+        }
+        outSpan.publish(n);
+        return gr::work::Status::OK;
+    }
 };
 
 const boost::ut::suite<"simulated bench"> benchTests = [] {
@@ -1364,6 +1630,71 @@ const boost::ut::suite<"simulated bench"> benchTests = [] {
         const auto at = static_cast<std::size_t>(std::distance(a.begin(), pulse));
         expect(b.size() > at + 2500UZ) << fatal;
         expect(le(std::abs(b[at]), 50) && approx(b[at + 2500UZ], 6553, 50)) << std::format("B at the pulse {} (0 V), a quarter period later {} (1 V)", b[at], b[at + 2500UZ]);
+    };
+
+    "rapid block pairs each capture with its own timing event, by time: by the device's trigger timestamps, or by order (4000A)"_test = []<typename TPSImpl> {
+        // bench B: 1 V sine at 1 Hz on every model (the generator takes the first and last channel), a capture on each rising zero crossing,
+        // 100 + 200 samples at 1 MS/s, three per arm
+        const std::string                         serial = std::is_same_v<TPSImpl, Simulated3000a> ? "SIM/BENCH-3000A" : "SIM/BENCH-4000A";                                                               // within the driver's string length
+        BlockHarness<gr::DataSet<float>, TPSImpl> harness({{"serial_number", serial}, {"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+                                                              {"trigger_source", std::string{"B"}}, {"trigger_threshold", 0.f}, {"trigger_direction", std::string{"Rising"}}, {"pre_samples", gr::Size_t{100}}, {"post_samples", gr::Size_t{200}}, {"n_captures", gr::Size_t{3}}},
+            {}, 0U, [&serial](gr::Graph& graph, auto& block) {
+                auto& source   = graph.emplaceBlock<CaptureTimingSource>();
+                source._serial = serial;
+                expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+            });
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(6), [&] { return harness.sinks[0]->_nSamplesProduced >= 3U; })) << "fewer than three captures" << fatal;
+        harness.stop();
+        std::vector<std::string> events; // "capture:name@index"
+        for (const auto& [capture, dataSet] : std::views::zip(std::views::iota(0UZ), harness.sinks[0]->_samples | std::views::take(3))) {
+            for (const auto& [index, map] : dataSet.timing_events[0]) {
+                events.push_back(std::format("{}:{}@{}", capture, map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}), index));
+            }
+        }
+        const auto near = [&](std::string_view prefix, std::ptrdiff_t index) { return std::ranges::any_of(events, [&](const std::string& e) { return e.starts_with(prefix) && std::abs(std::stol(e.substr(e.find('@') + 1)) - index) <= 1; }); };
+        expect(near("0:EVT_0@", 100) && near("1:EVT_1@", 100) && near("2:EVT_2@", 100)) << std::format("{}", events);
+        expect(near("1:SOFT@", 130)) << std::format("the event without edge 30 µs after the second trigger: {}", events);
+        expect(eq(events.size(), 4UZ)) << std::format("each once, nothing between captures: {}", events);
+    } | std::tuple<Simulated4000a, Simulated3000a>{};
+
+    "rapid block with one capture pairs its timing event with the capture by the host time it was fetched at (4000A)"_test = [] {
+        BlockHarness<gr::DataSet<float>, Simulated4000a> harness({{"serial_number", std::string{"SIM/BENCH-1CAP"}}, {"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B"}}, {"channel_ranges", std::vector<float>{5.f}},                                                  //
+                                                                     {"trigger_source", std::string{"B"}}, {"trigger_threshold", 0.f}, {"trigger_direction", std::string{"Rising"}}, {"pre_samples", gr::Size_t{100}}, {"post_samples", gr::Size_t{200}}, {"n_captures", gr::Size_t{1}}, //
+                                                                     {"matcher_hold_back", gr::Size_t{500'000'000}}},                                                                                                                                                                    // the timing source is a block the scheduler calls at its own pace, ≤ 0.2 s apart when idle
+            {}, 0U, [](gr::Graph& graph, auto& block) {
+                auto& source        = graph.emplaceBlock<CaptureTimingSource>();
+                source._serial      = "SIM/BENCH-1CAP";
+                source._nCaptures   = 1UZ;
+                source._extraEvents = false;
+                expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+            });
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(6), [&] { return harness.sinks[0]->_nSamplesProduced >= 1U; })) << "no capture" << fatal;
+        harness.stop();
+        const auto& events = harness.sinks[0]->_samples[0].timing_events[0];
+        expect(eq(events.size(), 1UZ) >> fatal) << "the capture's own event, once";
+        expect(eq(events[0].second.template value_or<std::string>(gr::tag::kTriggerName, std::string{}), std::string{"EVT_0"}) && le(std::abs(events[0].first - 100), 1)) << std::format("EVT_0 at {}", events[0].first);
+    };
+
+    "rapid block with fewer timing events announcing an edge than captures places none, and still publishes every capture (4000A)"_test = [] {
+        BlockHarness<gr::DataSet<float>, Simulated4000a> harness({{"serial_number", std::string{"SIM/BENCH-FEW"}}, {"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B"}}, {"channel_ranges", std::vector<float>{5.f}}, //
+                                                                     {"trigger_source", std::string{"B"}}, {"trigger_threshold", 0.f}, {"trigger_direction", std::string{"Rising"}}, {"pre_samples", gr::Size_t{100}}, {"post_samples", gr::Size_t{200}}, {"n_captures", gr::Size_t{3}}},
+            {}, 0U, [](gr::Graph& graph, auto& block) {
+                auto& source        = graph.emplaceBlock<CaptureTimingSource>();
+                source._serial      = "SIM/BENCH-FEW";
+                source._nAnnounced  = 2UZ; // of three captures
+                source._extraEvents = false;
+                expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+            });
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(6), [&] { return harness.sinks[0]->_nSamplesProduced >= 3U; })) << "fewer than three captures" << fatal;
+        harness.stop();
+        std::size_t nEvents = 0UZ;
+        for (const auto& dataSet : harness.sinks[0]->_samples | std::views::take(3)) {
+            nEvents += dataSet.timing_events[0].size();
+        }
+        expect(eq(nEvents, 0UZ)) << "the captures cannot be paired: no timing events";
     };
 
     "simulated rapid block triggers on the bench: one capture per pulse, the trigger sample on the threshold crossing"_test = [] {

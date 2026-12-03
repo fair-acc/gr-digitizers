@@ -156,11 +156,12 @@ struct SimulatedDevice {
         std::chrono::milliseconds                                                                    pollDelay{0};         // `getStreamingLatestValues` spends this long inside the driver (models its latency)
         // real-time device (instead of `streamingChunks`): samples accrue at the streaming rate into a FIFO of this many samples;
         // a backlog beyond it corrupts the stream silently until it restarts (as measured on a 4824A polled too slowly)
-        std::uint64_t deviceFifoSamples = 0U;
-        double        maxStreamingRate  = 0.0;                                     // S/s summed over the enabled channels that `runStreaming` accepts; 0: no limit
-        std::size_t   modelChannels     = std::numeric_limits<std::size_t>::max(); // analog channels of the model; a family's smaller models lack the higher ones
-        bool          bench             = false;                                   // `benchVolts` in real time instead of the script (a device created on first use)
-        bool          hardwareRoles     = false;                                   // a second acquisition on the device is refused, as on hardware (else: it gets a simulated device of its own)
+        std::uint64_t                                   deviceFifoSamples = 0U;
+        std::function<double(double secondsSinceStart)> deliveryLag{};                                              // real-time device: how long the newest samples are held back [s] (a USB or host stall), by the time since the stream started
+        double                                          maxStreamingRate = 0.0;                                     // S/s summed over the enabled channels that `runStreaming` accepts; 0: no limit
+        std::size_t                                     modelChannels    = std::numeric_limits<std::size_t>::max(); // analog channels of the model; a family's smaller models lack the higher ones
+        bool                                            bench            = false;                                   // `benchVolts` in real time instead of the script (a device created on first use)
+        bool                                            hardwareRoles    = false;                                   // a second acquisition on the device is refused, as on hardware (else: it gets a simulated device of its own)
     };
 
     struct ChannelSetting {
@@ -660,6 +661,10 @@ struct SimulatedPicoscope : TBase {
         if (device.config.maxStreamingRate > 0.0 && rate * static_cast<double>(enabledChannels) > device.config.maxStreamingRate) {
             return PICO_INVALID_SAMPLE_INTERVAL;
         }
+        if (device.config.deviceFifoSamples > 0U && device.state.streamRate > 0.0) { // a restart: the device's counter runs on in real time, past what was
+            const auto acquired   = device.state.deviceStreamed + static_cast<std::uint64_t>(std::chrono::duration<double>(std::chrono::steady_clock::now() - device.state.streamStart).count() * device.state.streamRate);
+            device.state.streamed = std::max(device.state.streamed, acquired); // still in the FIFO and what the stop missed: lost
+        }
         device.state.overviewSize   = overviewBufferSize;
         device.state.writePosition  = 0U;
         device.state.streaming      = true;
@@ -698,10 +703,12 @@ struct SimulatedPicoscope : TBase {
         }
         std::size_t nSamples = config.streamingChunks.empty() ? 0UZ : config.streamingChunks[state.chunkIndex++ % config.streamingChunks.size()];
         if (config.deviceFifoSamples > 0U) { // what the device acquired since the stream started and nobody fetched yet
-            const auto acquired = state.deviceStreamed + static_cast<std::uint64_t>(std::chrono::duration<double>(std::chrono::steady_clock::now() - state.streamStart).count() * state.streamRate);
-            const auto backlog  = acquired - std::min(acquired, state.streamed);
-            state.fifoOverrun   = state.fifoOverrun || backlog > config.deviceFifoSamples;
-            nSamples            = static_cast<std::size_t>(backlog);
+            const double elapsed     = std::chrono::duration<double>(std::chrono::steady_clock::now() - state.streamStart).count();
+            const auto   acquired    = state.deviceStreamed + static_cast<std::uint64_t>(elapsed * state.streamRate);
+            const auto   deliverable = state.deviceStreamed + static_cast<std::uint64_t>(std::max(0.0, elapsed - (config.deliveryLag ? config.deliveryLag(elapsed) : 0.0)) * state.streamRate);
+            const auto   backlog     = acquired - std::min(acquired, state.streamed);
+            state.fifoOverrun        = state.fifoOverrun || backlog > config.deviceFifoSamples;
+            nSamples                 = deliverable - std::min(deliverable, state.streamed);
         }
         nSamples = static_cast<std::size_t>(std::min<std::uint64_t>(nSamples, config.streamingTotal - std::min(config.streamingTotal, state.streamed)));
         if (state.writePosition >= state.overviewSize) {
@@ -787,6 +794,29 @@ struct SimulatedPicoscope : TBase {
         if (!completed || state.readyNotified || state.blockReady == nullptr) {
             return PICO_OK;
         });
+    }
+
+    /// the family's trigger timestamps (3000A, 5000A, 6000; the 4000A has none): bench captures at their trigger times, scripted ones
+    /// back to back with a capture's length between them
+    PICO_STATUS captureTimestamps(std::uint32_t fromSegmentIndex, std::uint32_t toSegmentIndex, std::span<std::uint64_t> samples) const
+    requires requires(const TBase& base, std::span<std::uint64_t> span) { base.captureTimestamps(0U, 0U, span); }
+    {
+        SimulatedDevice&                    device = this->device();
+        const SimulatedDevice::CallInFlight inFlight(device);
+        if (inFlight.overlaps) {
+            return device.refuseOverlap();
+        }
+        std::scoped_lock lock(device.mutex);
+        if (const PICO_STATUS status = device.enter("captureTimestamps"); status != PICO_OK) {
+            return status;
+        }
+        const SimulatedDevice::State& state       = device.state;
+        const std::uint64_t           captureSize = static_cast<std::uint64_t>(state.preSamples + state.postSamples);
+        for (std::uint32_t segment = fromSegmentIndex; segment <= toSegmentIndex; ++segment) {
+            const bool bench                    = device.config.bench && segment < state.captureTriggers.size();
+            samples[segment - fromSegmentIndex] = bench ? static_cast<std::uint64_t>(std::llround((state.captureTriggers[segment] - state.captureTriggers.front()) / state.benchInterval)) : segment * 2U * captureSize;
+        }
+        return PICO_OK;
     }
 
     PICO_STATUS getValuesBulk(std::uint32_t* noOfSamples, std::uint32_t fromSegmentIndex, std::uint32_t toSegmentIndex, std::uint32_t /*downSampleRatio*/, RatioModeType /*downSampleRatioMode*/, std::int16_t* overflow) const {

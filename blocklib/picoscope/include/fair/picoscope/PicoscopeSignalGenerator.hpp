@@ -127,22 +127,27 @@ struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
 
     /// owns the generator side of the unit while running: reads `in` and `timingIn`, configures the generator when anything changed, fires a burst per matching tag
     void generatorLoop() {
-        constexpr auto        kPollPeriod  = std::chrono::milliseconds(1);
-        constexpr std::size_t kMaxFailures = 3UZ; // consecutive driver errors before the block reports and stops
-        std::size_t           failures     = 0UZ;
+        constexpr auto                        kPollPeriod = std::chrono::milliseconds(1);
+        std::size_t                           failures    = 0UZ; // consecutive driver errors
+        std::chrono::steady_clock::time_point retryAt{};         // after one: the next try, `detail::kDriverRetryPeriod` later, as the acquisition's
         while (gr::lifecycle::isActive(this->state()) && !_ioTask.stopRequested()) {
             const auto pollStart = std::chrono::steady_clock::now();
             this->applyChangedSettings(); // on the thread that drives the generator
             takeNewestWaveform();
             _pendingBursts += consumeMatchingTags();
+            if (pollStart < retryAt) {
+                std::this_thread::sleep_until(pollStart + kPollPeriod);
+                continue;
+            }
             if (const auto inEffect = drive(); inEffect.has_value()) {
                 failures = *inEffect ? 0UZ : failures; // a setting waiting for the acquisition to pause has not succeeded yet
-            } else if (++failures > kMaxFailures) {
-                this->emitErrorMessage(std::format("{}::generatorLoop()", this->name), gr::Error(std::format("driver error, retries exhausted: {} ({})", inEffect.error().getDescription(), inEffect.error().getError())));
+            } else if (++failures > detail::kDriverRetries) {
+                this->emitErrorMessage("generatorLoop()", gr::Error(std::format("driver error, retries exhausted: {} ({})", inEffect.error().getDescription(), inEffect.error().getError())));
                 this->requestStop();
                 break;
             } else {
                 gr::log::warning("{}: driver error, retrying: {} ({})", this->name.value, inEffect.error().getDescription(), inEffect.error().getError());
+                retryAt = pollStart + detail::kDriverRetryPeriod;
             }
             std::this_thread::sleep_until(pollStart + kPollPeriod);
         }

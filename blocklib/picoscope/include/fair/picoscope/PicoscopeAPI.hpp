@@ -233,6 +233,19 @@ concept PicoscopeImplementationLike = requires(T picoScopeImpl, PICO_STATUS stat
     };
 };
 
+namespace detail {
+inline constexpr std::size_t kStreamingChunkBaseSamples = 16384UZ; // the chunk's samples per channel up to `kStreamingChunkRateStepHz`
+inline constexpr double      kStreamingChunkRateStepHz  = 1e6;     // the chunk grows by `kStreamingChunkBaseSamples` per started step of the sample rate
+
+/// samples per channel one streaming poll can fetch at most (the driver's overview buffer): ≥ 16 ms of data
+inline constexpr std::size_t kDriverRetries     = 3UZ;                            // after a driver error: retries before the block gives up
+inline constexpr auto        kDriverRetryPeriod = std::chrono::milliseconds(500); // the wait before each
+
+[[nodiscard]] inline std::int64_t nowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
+[[nodiscard]] inline std::size_t streamingChunkSamples(float sampleRate) { return kStreamingChunkBaseSamples * std::max(1UZ, static_cast<std::size_t>(std::ceil(static_cast<double>(sampleRate) / kStreamingChunkRateStepHz))); }
+} // namespace detail
+
 /// the smallest input range of the model at or above `requested` [V], its largest when none is, ±5 V for a value that is not a range
 template<PicoscopeImplementationLike TPSImpl>
 [[nodiscard]] float supportedRange(float requested) {
@@ -378,13 +391,28 @@ struct UnitRegistry {
 };
 } // namespace detail
 
+namespace detail {
+/// hands acquired data to a `poll()` handler: a callable, an optional one, or `std::nullopt` for none
+template<typename THandler, typename... TArgs>
+void callHandler(const THandler& handler, TArgs&&... args) {
+    if constexpr (std::is_same_v<THandler, std::nullopt_t>) {
+        // no handler
+    } else if constexpr (requires { handler.has_value(); }) {
+        if (handler.has_value()) {
+            (*handler)(std::forward<TArgs>(args)...);
+        }
+    } else {
+        handler(std::forward<TArgs>(args)...);
+    }
+}
+} // namespace detail
+
 /**
  * A simple C++ wrapper that abstracts away the picoscope-specific API and provides a simple C++ native API to be used in gnuradio4 blocks.
  * Also includes proper error handling and retry machinery to recover from temporary failures and prevent blocking calls.
  */
 template<PicoscopeImplementationLike TPSImpl>
 class PicoscopeWrapper {
-    using HandlerT = std::optional<std::function<void(std::span<std::span<const std::int16_t>>, std::int16_t)>>;
 
     static constexpr std::size_t kDigitalPortBuffers = 2UZ; // the digital ports arrive in two driver buffers: the lower and the higher 8 bits
     struct StreamingAcquisitionContext {
@@ -401,7 +429,8 @@ class PicoscopeWrapper {
         StreamingAcquisitionContext(StreamingAcquisitionContext&)            = delete;
         StreamingAcquisitionContext& operator=(StreamingAcquisitionContext&) = delete;
 
-        std::expected<void, Error> poll(const HandlerT& dataHandler) {
+        template<typename THandler>
+        std::expected<void, Error> poll(const THandler& dataHandler) {
             if (scope._restartAcquisition) {
                 if (auto res = scope.restartContext(*this); !res.has_value()) {
                     return res;
@@ -419,7 +448,7 @@ class PicoscopeWrapper {
             }
             struct Ctx {
                 StreamingAcquisitionContext& ctx;
-                const HandlerT&              handler;
+                const THandler&              handler;
             } valueContext{*this, dataHandler};
             auto streamingReadyCallback = static_cast<typename TPSImpl::StreamingReadyType>([](int16_t /*handle*/, typename TPSImpl::NSamplesType noOfSamples, uint32_t startIndex, int16_t overflow, uint32_t /*triggerAt*/, int16_t /*triggered*/, int16_t /*autoStop*/, void* vobj) {
                 auto                                           dataContext = static_cast<Ctx*>(vobj);
@@ -429,8 +458,10 @@ class PicoscopeWrapper {
                 auto                                           activeChannelsDigital = dataContext->ctx.enableDigital ? kDigitalPortBuffers : 0UZ;
                 const std::span<const int16_t>                 dataBuffer            = dataContext->ctx.scope._data;
                 const std::size_t                              segmentSize           = dataBuffer.size() / (activeChannels + activeChannelsDigital);
+                const std::size_t                              start                 = std::min(static_cast<std::size_t>(startIndex), segmentSize); // the driver's range, bounded once to a channel's segment
+                const std::size_t                              nSamples              = std::min(static_cast<std::size_t>(noOfSamples), segmentSize - start);
                 for (std::size_t i = 0; i < activeChannels; i++) {
-                    acquisitionData[i] = dataBuffer.subspan(i * segmentSize + startIndex, static_cast<std::size_t>(noOfSamples));
+                    acquisitionData[i] = dataBuffer.subspan(i * segmentSize + start, nSamples);
                 }
                 if constexpr (TPSImpl::kNDigitalChannels > 0) {
                     if (dataContext->ctx.enableDigital) {
@@ -440,9 +471,7 @@ class PicoscopeWrapper {
                         ++activeChannels;
                     }
                 }
-                if (dataContext->handler) {
-                    dataContext->handler.value()(std::span(acquisitionData).subspan(0, activeChannels), overflow);
-                }
+                detail::callHandler(dataContext->handler, std::span(acquisitionData).subspan(0, activeChannels), overflow);
             });
             if (const PICO_STATUS res = scope._unit->driver.getStreamingLatestValues(streamingReadyCallback, &valueContext); res != PICO_OK && res != PICO_BUSY) { // busy: no data ready yet (a 4824A under load), polled again next time
                 return std::unexpected(Error(res));
@@ -478,9 +507,7 @@ class PicoscopeWrapper {
                 if (auto result = scope.disableTrigger(); !result.has_value()) { // the edges are found in software; an armed driver trigger keeps a PicoSDK thread spinning (4824A: one core at any rate)
                     return result;
                 }
-                const std::size_t kBaseBuf = 16384;
-                const std::size_t mult     = std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(static_cast<double>(freq) / 1e6)));
-                scope._data.resize(activeChannels * mult * kBaseBuf);
+                scope._data.resize(activeChannels * detail::streamingChunkSamples(freq));
                 const std::size_t segmentSize = scope._data.size() / activeChannels;
                 std::size_t       j           = 0;
                 for (const auto& [output, chan] : std::views::zip(TPSImpl::kOutputs, scope._channelConfig | std::views::values)) {
@@ -513,6 +540,11 @@ class PicoscopeWrapper {
                 if (auto result = scope.refreshMaxValue(); !result.has_value()) {
                     return result;
                 }
+                std::int32_t memorySamples = 0; // one segment: the whole memory is the streaming FIFO (a rapid block may have split it)
+                if (const PICO_STATUS res = scope._unit->driver.memorySegments(1U, &memorySamples); res != PICO_OK) {
+                    return std::unexpected(Error(res));
+                }
+                scope._streamingFifoSamples    = static_cast<std::uint64_t>(memorySamples) / activeChannels; // shared by the enabled channels (4824A: as for a segment; the digital ports' two buffers unverified)
                 auto              timeInterval = detail::convertSampleRateToTimeInterval(freq);
                 const PICO_STATUS res          = scope._unit->driver.runStreaming( //
                     &timeInterval.interval,                               // in: desired interval, out: actual interval
@@ -559,7 +591,8 @@ class PicoscopeWrapper {
         TriggeredAcquisitionContext(TriggeredAcquisitionContext&)            = delete;
         TriggeredAcquisitionContext& operator=(TriggeredAcquisitionContext&) = delete;
 
-        std::expected<void, Error> poll(const HandlerT& dataHandler) {
+        template<typename THandler>
+        std::expected<void, Error> poll(const THandler& dataHandler) {
             if (scope._restartAcquisition) {
                 std::ignore               = scope.restartContext(*this);
                 scope._restartAcquisition = false;
@@ -596,6 +629,7 @@ class PicoscopeWrapper {
                 if (const PICO_STATUS res = scope._unit->driver.getNoOfProcessedCaptures(&nCapturesProcessed); res != PICO_OK) {
                     return std::unexpected(Error(res));
                 }
+                nCapturesCompleted = std::min(nCapturesCompleted, nCaptures); // bounded once: `_data` holds `nCaptures` captures
                 if (!scope._running) {
                     gr::log::debug("PicoscopeAPI: stopped active acquisition: {} captures completed, {} captures processed", nCapturesCompleted, nCapturesProcessed);
                 }
@@ -610,7 +644,15 @@ class PicoscopeWrapper {
                         std::println("Error: nCapturesCompleted: {}, nCapturesProcessed: {}, noOfSamples: {}, Error: {}: {}", nCapturesCompleted, nCapturesProcessed, noOfSamples, detail::statusToString(res), detail::statusToStringVerbose(res));
                     }
                     return std::unexpected(Error(res));
-                };
+                }
+                noOfSamples = std::min(noOfSamples, pre + post); // bounded once: a capture's share of `_data`
+                scope._captureTimestamps.clear();
+                if constexpr (requires(std::span<std::uint64_t> samples) { scope._unit->driver.captureTimestamps(0U, 0U, samples); }) {
+                    scope._captureTimestamps.resize(nCapturesCompleted);
+                    if (scope._unit->driver.captureTimestamps(0U, nCapturesCompleted - 1, scope._captureTimestamps) != PICO_OK) {
+                        scope._captureTimestamps.clear(); // the captures pair as on a model without timestamps
+                    }
+                }
                 constexpr std::size_t                          channels = TPSImpl::kNAnalogChannels + (TPSImpl::kNDigitalChannels > 0UZ ? 1UZ : 0UZ);
                 std::array<std::span<const int16_t>, channels> acquisitionData;
                 const std::size_t                              captureSize = pre + post;              // layout of `_data`, as registered in `start()`:
@@ -631,9 +673,7 @@ class PicoscopeWrapper {
                             ++j;
                         }
                     }
-                    if (dataHandler) {
-                        dataHandler.value()(std::span(acquisitionData).subspan(0, j), overRange[i]);
-                    }
+                    detail::callHandler(dataHandler, std::span(acquisitionData).subspan(0, j), overRange[i]);
                 }
                 started            = false; // getValuesBulk automatically stops any acquisition that would still be in progress
                 ready              = false;
@@ -758,24 +798,23 @@ class PicoscopeWrapper {
     bool                                    _verbose = false;
     bool                                    _claimed = false; // this acquisition holds the unit's acquisition role
     ContextVariant                          _activeContext{std::monostate{}};
-    std::vector<int16_t>                    _data; // data buffer used by the picoscope to store acquisition data
-    AcquisitionMode                         _acquisitionMode = AcquisitionMode::Streaming;
+    std::vector<int16_t>                    _data;              // data buffer used by the picoscope to store acquisition data
+    std::vector<std::uint64_t>              _captureTimestamps; // rapid block: device samples from the first capture's trigger to each one's; empty without
 
     using ChannelConfigType = std::array<std::pair<bool, ChannelConfig>, TPSImpl::kNAnalogChannels>;
     ChannelConfigType              _channelConfig{};
     std::pair<bool, TriggerConfig> _triggerConfig{true, TriggerConfig{}}; // modified, config
     bool                           _restartAcquisition = false;
 
-    std::optional<std::chrono::steady_clock::time_point> _pauseStart;               // the acquisition paused for a generator setting
-    std::uint64_t                                        _samplesLostToPauses = 0U; // streaming: not acquired during those pauses
-    std::chrono::steady_clock::time_point                _lastFetch;                // streaming: the last poll that fetched what the device had acquired
-    bool                                                 _running = true;
+    std::optional<std::chrono::steady_clock::time_point> _pauseStart;                // the acquisition paused for a generator setting
+    std::uint64_t                                        _samplesLostToPauses = 0U;  // streaming: not acquired during those pauses
+    std::chrono::steady_clock::time_point                _lastFetch;                 // streaming: the last poll that fetched what the device had acquired
+    std::uint64_t                                        _streamingFifoSamples = 0U; // streaming: the device's FIFO per enabled channel
+    bool                                                 _running              = true;
 
-    static constexpr std::size_t          kMaxErrors   = 3UZ;                            // retries before `poll()` gives up
-    static constexpr auto                 kRetryPeriod = std::chrono::milliseconds(500); // the wait between retries
-    std::size_t                           _errorCount  = 0;                              // store the performed retries in case of function failures
-    std::chrono::steady_clock::time_point _lastTry;                                      // saves the timestamp of the last failed attempt.
-    std::optional<Error>                  _lastError{};                                  // stores the last error when talking to the driver
+    std::size_t                           _errorCount = 0; // store the performed retries in case of function failures
+    std::chrono::steady_clock::time_point _lastTry;        // saves the timestamp of the last failed attempt.
+    std::optional<Error>                  _lastError{};    // stores the last error when talking to the driver
 
     std::expected<void, Error> setChannel(const std::size_t id, ChannelConfig config) {
         if (std::holds_alternative<std::monostate>(_activeContext)) {
@@ -998,17 +1037,19 @@ public:
         if (_verbose) {
             std::println("error occurred({}): {}:{}", _errorCount, _lastError->getError(), _lastError->getDescription());
         }
-        return std::unexpected(error); // every failure reaches the caller; `poll()` retries after `kRetryPeriod` until `retriesExhausted()`
+        return std::unexpected(error); // every failure reaches the caller; `poll()` retries after `detail::kDriverRetryPeriod` until `retriesExhausted()`
     }
 
     /// `poll()` has given up: the last error repeats until the wrapper is replaced
-    [[nodiscard]] bool retriesExhausted() const { return _errorCount > kMaxErrors; }
+    [[nodiscard]] bool retriesExhausted() const { return _errorCount > detail::kDriverRetries; }
 
-    std::expected<void, Error> poll(const HandlerT& fn = std::nullopt) {
-        if (_errorCount > kMaxErrors) {
+    /// `fn(channels, overflow)` per block of data fetched: a callable, an optional one, or none
+    template<typename THandler = std::nullopt_t>
+    std::expected<void, Error> poll(const THandler& fn = std::nullopt) {
+        if (_errorCount > detail::kDriverRetries) {
             return std::unexpected(_lastError.value_or(Error("unknown error")));
         }
-        if (_lastTry + kRetryPeriod > std::chrono::steady_clock::now()) {
+        if (_lastTry + detail::kDriverRetryPeriod > std::chrono::steady_clock::now()) {
             return {}; // wait for some time before retrying operation
         }
         std::lock_guard lock(_unit->mutex);
@@ -1082,8 +1123,19 @@ public:
     /// streaming samples not acquired while the acquisition paused for a generator setting, since the last call (estimated)
     [[nodiscard]] std::uint64_t takeSamplesLostToPauses() { return std::exchange(_samplesLostToPauses, 0U); }
 
+    /// samples per enabled channel the device holds while streaming before it overruns (silently: what it delivers after is corrupt);
+    /// 0 until streaming started
+    [[nodiscard]] std::uint64_t streamingFifoSamples() const { return _streamingFifoSamples; }
+
+    /// stops and starts the running acquisition at the next poll, with unchanged settings (streaming: after a FIFO overrun)
+    void restartAcquisition() { _restartAcquisition = true; }
+
     /// the device's maximum ADC count (full scale), read when an acquisition starts
     [[nodiscard]] std::int16_t maxValue() const { return _unit->maxValue; }
+
+    /// rapid block, during a poll's captures: device samples from the first capture's trigger to each one's (3000A, 5000A, 6000); empty on
+    /// models without trigger timestamps (4000A)
+    [[nodiscard]] std::span<const std::uint64_t> captureTimestamps() const { return _captureTimestamps; }
 
     /// the sampling rate the driver uses for the running acquisition; 0 until it started
     [[nodiscard]] float actualSampleRate() const {
