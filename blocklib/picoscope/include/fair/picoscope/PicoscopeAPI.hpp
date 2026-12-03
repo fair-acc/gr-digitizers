@@ -6,6 +6,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <ranges>
 #include <source_location>
 #include <thread>
 #include <utility>
@@ -110,29 +112,29 @@ inline constexpr float kDefaultDigitalThresholdVolts = 1.5f;
 
 /// a family's timebase table: sampling interval `2^n / fastClockHz` for `firstTimebase <= n < firstLinearTimebase`, `(n - linearOffset) / linearClockHz` for `n >= firstLinearTimebase`
 struct TimebaseLayout {
-    double        fastClock;    // Hz
-    std::uint32_t nFirst;       // smallest valid timebase
-    std::uint32_t nLinear;      // first timebase of the linear part
-    double        linearClock;  // Hz
-    std::int64_t  linearOffset; // interval(n) = (n - linearOffset) / linearClock
+    double        fastClockHz;
+    std::uint32_t firstTimebase;
+    std::uint32_t firstLinearTimebase;
+    double        linearClockHz;
+    std::int64_t  linearOffset;
 };
 
-[[nodiscard]] constexpr double timebaseInterval(const TimebaseLayout& layout, std::uint32_t n) { return n < layout.nLinear ? static_cast<double>(1ULL << n) / layout.fastClock : static_cast<double>(static_cast<std::int64_t>(n) - layout.linearOffset) / layout.linearClock; }
+[[nodiscard]] constexpr double timebaseInterval(const TimebaseLayout& layout, std::uint32_t n) { return n < layout.firstLinearTimebase ? static_cast<double>(1ULL << n) / layout.fastClockHz : static_cast<double>(static_cast<std::int64_t>(n) - layout.linearOffset) / layout.linearClockHz; }
 
 /// the valid timebase whose sampling interval is nearest to `1 / desiredFreq` (the fastest one for a non-positive rate), with its actual frequency
 [[nodiscard]] constexpr TimebaseResult nearestTimebase(const TimebaseLayout& layout, float desiredFreq) {
     constexpr double kMaxTimebase = static_cast<double>(std::numeric_limits<std::uint32_t>::max()); // the driver's 32-bit timebase
     if (!(desiredFreq > 0.f)) {
-        return {layout.nFirst, static_cast<float>(1.0 / timebaseInterval(layout, layout.nFirst))};
+        return {layout.firstTimebase, static_cast<float>(1.0 / timebaseInterval(layout, layout.firstTimebase))};
     }
     const double  desiredInterval = 1.0 / static_cast<double>(desiredFreq);
-    const double  linearN         = std::clamp(desiredInterval * layout.linearClock + static_cast<double>(layout.linearOffset) + 0.5, static_cast<double>(layout.nLinear), kMaxTimebase);
+    const double  linearN         = std::clamp(desiredInterval * layout.linearClockHz + static_cast<double>(layout.linearOffset) + 0.5, static_cast<double>(layout.firstLinearTimebase), kMaxTimebase);
     std::uint32_t best            = static_cast<std::uint32_t>(linearN); // rounded, in range
     const auto    distance        = [&](std::uint32_t n) {
         const double d = timebaseInterval(layout, n) - desiredInterval;
         return d < 0.0 ? -d : d;
     };
-    for (std::uint32_t n = layout.nFirst; n < layout.nLinear; ++n) {
+    for (std::uint32_t n = layout.firstTimebase; n < layout.firstLinearTimebase; ++n) {
         if (distance(n) < distance(best)) {
             best = n;
         }
@@ -897,7 +899,14 @@ public:
     }
 
     explicit PicoscopeWrapper(const std::string_view serial, bool verbose) : _unit{detail::UnitRegistry<TPSImpl>::findOrOpen(serial)}, _verbose{verbose} {
-        std::lock_guard lock(_unit->mutex);
+        std::unique_lock lock(_unit->mutex);
+        if constexpr (requires { _unit->driver.unusedSerial(); }) { // a simulated unit: a further acquisition gets a simulated unit of its own
+            if (const std::optional<std::string> ownSerial = _unit->acquiring ? _unit->driver.unusedSerial() : std::nullopt) {
+                lock.unlock();
+                _unit = detail::UnitRegistry<TPSImpl>::findOrOpen(*ownSerial);
+                lock  = std::unique_lock(_unit->mutex);
+            }
+        }
         _claimed         = !_unit->acquiring;
         _unit->acquiring = true;
     }

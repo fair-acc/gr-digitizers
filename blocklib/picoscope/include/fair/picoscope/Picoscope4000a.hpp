@@ -74,7 +74,7 @@ struct Picoscope4000a {
     static constexpr RatioModeType kRatioNone{PS4000A_RATIO_MODE_NONE};
 
     // picoscope-4000-series-a-api-programmers-guide.pdf, p. 24: tS = (n + 1) / 80 MHz; the maximum rate depends on the enabled channels
-    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClock = 80e6, .nFirst = 0U, .nLinear = 0U, .linearClock = 80e6, .linearOffset = -1};
+    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClockHz = 80e6, .firstTimebase = 0U, .firstLinearTimebase = 0U, .linearClockHz = 80e6, .linearOffset = -1};
 
     [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 
