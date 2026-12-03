@@ -233,6 +233,18 @@ concept PicoscopeImplementationLike = requires(T picoScopeImpl, PICO_STATUS stat
     };
 };
 
+/// the smallest input range of the model at or above `requested` [V], its largest when none is, ±5 V for a value that is not a range
+template<PicoscopeImplementationLike TPSImpl>
+[[nodiscard]] float supportedRange(float requested) {
+    constexpr float kDefaultRange = 5.f;
+    if (!(requested > 0.f)) {
+        return kDefaultRange;
+    }
+    const auto ranges    = TPSImpl::kRanges | std::views::keys | std::views::transform(toAnalogChannelRangeValue);
+    auto       atOrAbove = ranges | std::views::filter([requested](float range) { return range >= requested * (1.f - 1e-6f); }); // a value parsed from text may miss the table's float by an ulp
+    return atOrAbove.empty() ? std::ranges::max(ranges) : std::ranges::min(atOrAbove);
+}
+
 struct DeviceInformation {
     std::string model;
     std::string serial;
@@ -1110,8 +1122,8 @@ public:
     [[nodiscard]] const TriggerConfig& getTriggerConfig() const { return _triggerConfig; };
 
     void configureTrigger(TriggerConfig config) {
-        config.modified = _triggerConfig.modified || _triggerConfig != config;
-        _triggerConfig  = config;
+        const bool modified = _triggerConfig.first || _triggerConfig.second != config;
+        _triggerConfig      = {modified, config};
     }
 
     void setPaused(const bool value) { _running = !value; }

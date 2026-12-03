@@ -289,6 +289,33 @@ struct BlockHarness {
     return std::ranges::any_of(sink._tags, [&](const auto& tag) { return tag.index == index && tag.map.contains(gr::tag::kSampleRate) && tag.map.template value_or<float>(gr::tag::kSampleRate, 0.f) == sampleRate; });
 }
 
+const boost::ut::suite<"input range: the model's next larger one"> rangeTests = [] {
+    using namespace boost::ut;
+
+    "a range the model lacks becomes its next larger one, the largest above it, ±5 V for a value that is no range"_test = [] {
+        for (const auto& [requested, expected] : std::vector<std::pair<float, float>>{{1.5f, 2.f}, {1.f, 1.f}, {0.1f, 0.1f}, {0.0099f, 0.01f}, {0.011f, 0.02f}, {150.f, 200.f}, {300.f, 200.f}, {0.f, 5.f}, {-1.f, 5.f}, {std::numeric_limits<float>::quiet_NaN(), 5.f}}) {
+            expect(eq(supportedRange<Picoscope4000a>(requested), expected)) << std::format("requested ±{} V", requested); // 4000A: ±10 mV … ±200 V, 1-2-5 steps
+        }
+    };
+
+    "an unsupported channel range is replaced by the next larger one: the setting, the device and the signal info read it"_test = [] {
+        // dal024: channel_ranges {5, 1.5} set ±5 V on the hardware, but the scaling used 1.5 V: a 0.6 V input read as 0.18 V
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<float> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f, 1.5f}}});
+        expect(harness.picoscope->channel_ranges.value == std::vector<float>{5.f, 2.f}) << "the setting";
+        const std::optional<gr::pmt::Value> active       = harness.picoscope->settings().get("channel_ranges");
+        const auto                          activeRanges = active ? gr::pmt::convert_safely<gr::Tensor<float>>(*active) : std::unexpected(std::string{"not set"});
+        expect(activeRanges.has_value() && std::ranges::equal(*activeRanges, std::vector<float>{5.f, 2.f})) << "the active setting (what settings().get() reports)";
+        harness.run();
+        expect(harness.awaitSamples(1UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+        expect(simulatedDevice().state.channels.at(1).range == static_cast<int>(PICO_X1_PROBE_2V)) << "the device's range of B";
+        const auto signalMax = std::ranges::find_if(harness.sinks[1]->_tags, [](const auto& tag) { return tag.map.contains(gr::tag::kSignalMax); });
+        expect(signalMax != harness.sinks[1]->_tags.end()) << "no signal info on B" << fatal;
+        expect(eq(signalMax->map.template value_or<float>(gr::tag::kSignalMax, 0.f), 2.f)) << "signal_max of B";
+    };
+};
+
 const boost::ut::suite<"timebase: nearest sampling interval"> timebaseTests = [] {
     using namespace boost::ut;
     struct Case {
@@ -863,6 +890,19 @@ const boost::ut::suite<"simulated driver: Picoscope block rapid block"> rapidBlo
     };
 };
 
+/// the block's `sample_rate` as `settings().get()` reports it, once it is within `tolerance` of `expected` (2 s at most): the
+/// acquisition loop applies what the block puts back at its next settings check
+template<typename TBlock>
+[[nodiscard]] float activeSampleRate(TBlock& block, float expected, float tolerance) {
+    float rate  = 0.f;
+    std::ignore = awaitCondition(std::chrono::seconds(2), [&] {
+        const std::optional<gr::pmt::Value> active = block.settings().get("sample_rate");
+        rate                                       = active ? active->template value_or<float>(0.f) : 0.f;
+        return std::abs(rate - expected) <= tolerance;
+    });
+    return rate;
+}
+
 const boost::ut::suite<"simulated driver: Picoscope block sample rate"> sampleRateTests = [] {
     using namespace boost::ut;
 
@@ -876,6 +916,7 @@ const boost::ut::suite<"simulated driver: Picoscope block sample rate"> sampleRa
         BlockHarness<std::int16_t> harness({{"sample_rate", 83000.f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
         harness.run();
         expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        expect(approx(activeSampleRate(*harness.picoscope, 80e6f / 963.f, 0.01f), 80e6f / 963.f, 0.01f)) << "sample_rate reads the rate used"; // put back by the running loop
         harness.stop();
 
         // GR4 itself forwards the `sample_rate` setting (the requested rate) as a tag at index 0; the block's signal info follows it there, so merged in order the actual rate wins
@@ -883,6 +924,20 @@ const boost::ut::suite<"simulated driver: Picoscope block sample rate"> sampleRa
         const auto  info = std::ranges::find_last_if(tags, [](const auto& tag) { return tag.index == 0UZ && tag.map.contains(gr::tag::kSampleRate); });
         expect(info.begin() != tags.end()) << "signal info" << fatal;
         expect(approx(info.begin()->map.template value_or<float>(gr::tag::kSampleRate, 0.f), 80e6f / 963.f, 0.01f)) << "83073.73 Hz";
+        expect(eq(simulatedDevice().callCount("runStreaming"), 1UZ)) << "restarted for the rate it already uses";
+    };
+
+    "a setting that changes neither channels nor trigger, set while streaming, does not restart the stream"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}, {"trigger_source", std::string{"A"}}, {"trigger_threshold", 1.f}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 5000UZ)) << "no samples" << fatal;
+        std::ignore = harness.picoscope->settings().set({{"signal_names", std::vector<std::string>{"beam current"}}});
+        std::ignore = harness.picoscope->settings().activateContext();
+        expect(awaitCondition(std::chrono::seconds(2), [&] { return harness.picoscope->settings().get("signal_names").has_value() && !harness.picoscope->settings().changed(); })) << "not applied" << fatal;
+        expect(harness.awaitSamples(0UZ, static_cast<std::size_t>(harness.sinks[0]->_nSamplesProduced) + 5000UZ)) << "the acquisition stopped" << fatal;
+        harness.stop();
+        expect(eq(simulatedDevice().callCount("runStreaming"), 1UZ)) << "restarted for a setting the device does not use";
     };
 
     "rapid block DataSets carry the nearest achievable rate and its time axis"_test = [] {
@@ -892,6 +947,7 @@ const boost::ut::suite<"simulated driver: Picoscope block sample rate"> sampleRa
             {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
         harness.run();
         expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture" << fatal;
+        expect(approx(activeSampleRate(*harness.picoscope, static_cast<float>(kActual), 0.5f), static_cast<float>(kActual), 0.5f)) << "sample_rate reads the rate used"; // put back by the running loop
         harness.stop();
 
         const auto& dataSet = harness.sinks[0]->_samples[0];
