@@ -39,7 +39,7 @@ if(NOT gnuradio4_FOUND)
   FetchContent_Declare(
     gnuradio4
     GIT_REPOSITORY https://github.com/fair-acc/gnuradio4.git
-    GIT_TAG f0f48976111f55b0604e109381a3e09894212e12 # main as of 2026-10-29 (fair-acc/gnuradio4#864, #865)
+    GIT_TAG b3faf998569eeeda433056ec1bf02f5512f732c5 # main as of 2026-12-02
     EXCLUDE_FROM_ALL)
   list(APPEND GR_DIGITIZER_FETCH_CONTENT_LIST gnuradio4)
 endif()
@@ -57,7 +57,7 @@ if(ENABLE_OPENCMW)
   FetchContent_Declare(
     opencmw-cpp
     GIT_REPOSITORY https://github.com/fair-acc/opencmw-cpp.git
-    GIT_TAG 2487c6faa0b61ba9e56fdb432b41d3075f435c0a # latest as of 2026-09-24
+    GIT_TAG cf370fdf8ea424db427c449fe4f9bd4eb83b5a65 # latest as of 2026-12-03
     EXCLUDE_FROM_ALL)
   list(APPEND GR_DIGITIZER_FETCH_CONTENT_LIST "opencmw-cpp")
 endif()
