@@ -9,7 +9,11 @@
 
 #include <boost/ut.hpp>
 
+#include <cstdint>
+#include <format>
 #include <print>
+#include <tuple>
+#include <type_traits>
 
 #include "ProcessHelper.hpp"
 
@@ -54,6 +58,10 @@ const boost::ut::suite OpenCmwSourceTests = [] {
         std::this_thread::sleep_for(5s);
         std::println("stopping scheduler");
         gr::emit<message::Command::Set>(toScheduler, {{"state", std::string(magic_enum::enum_name(lifecycle::State::REQUESTED_STOP))}}, {.endpoint = block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+        for (const auto deadline = std::chrono::steady_clock::now() + 5s; sched.state() != lifecycle::State::STOPPED && std::chrono::steady_clock::now() < deadline;) { // the stop request is a message: the sink is read once the scheduler stopped
+            std::this_thread::sleep_for(10ms);
+        }
+        expect(sched.state() == lifecycle::State::STOPPED) << fatal;
 
         expect(sink._nSamplesProduced == 4_i);
         std::println("sink received samples: {}", sink._samples);
@@ -61,40 +69,52 @@ const boost::ut::suite OpenCmwSourceTests = [] {
         std::println("# CmwSourceBlock - finished");
     };
 
-    "OpenCmwSourceBlockLocal"_test = [](bool verbose = true) {
+    "OpenCmwSourceBlockLocal"_test = []<typename TPolicy>(TPolicy) {
+        constexpr bool kVerbose = true;
         std::println("# CmwSourceBlock local mock rda3 server - started");
 
-        Process rda3Server({"java", "-jar", "./DemoRda3Server.jar", "-cfg", "--cmw.rda3.transport.server.port=12345", "-sleep", "1400"});
-        std::this_thread::sleep_for(10ms); // some time for rda3 server startup
+        // a server per run: `qa_OpenCmwClient` runs its server on 12345 at the same time under `ctest -j`, and the global client context keeps the previous run's connection
+        constexpr auto kRda3Port = static_cast<std::uint16_t>(12346U + static_cast<unsigned>(TPolicy::value));
+        Process        rda3Server({"java", "-jar", "./DemoRda3Server.jar", "-cfg", std::format("--cmw.rda3.transport.server.port={}", kRda3Port), "-sleep", "1400"});
+        expect(awaitTcpPort(kRda3Port, 30s)) << "the RDA3 server did not start" << fatal;
 
         std::string DEVICE_NAME = "GSITemplateDevice";
-        std::string deviceHost{"rda3://localhost:12345"};
+        std::string deviceHost  = std::format("rda3://localhost:{}", kRda3Port);
 
         Graph testGraph;
         auto& src                 = testGraph.emplaceBlock<fair::opencmw::OpenCmwSource>({
             {"url", deviceHost + "/GSITemplateDevice/Acquisition?ctx=FAIR.SELECTOR.ALL"},
-            {"verbose_console", verbose},
+            {"verbose_console", kVerbose},
         });
         auto& extractFromMapBlock = testGraph.emplaceBlock<fair::opencmw::ExtractFromMap<double>>({{"fieldname", "voltage"}});
         auto& sink                = testGraph.emplaceBlock<TagSink<double, ProcessFunction::USE_PROCESS_ONE>>({{"name", "TagSink1"}});
         expect(testGraph.connect<"out", "in">(src, extractFromMapBlock).has_value());
         expect(testGraph.connect<"out", "in">(extractFromMapBlock, sink).has_value());
 
-        scheduler::Simple<scheduler::ExecutionPolicy::multiThreaded> sched{};
+        scheduler::Simple<TPolicy::value> sched{};
+        if constexpr (scheduler::blocksWhenIdle(TPolicy::value)) {
+            sched.watchdog_timeout = 60'000U; // within the test, only the source's progress notification wakes the parked scheduler
+        }
         std::ignore = sched.exchange(std::move(testGraph));
         MsgPortOut toScheduler;
         expect(toScheduler.connect(sched.msgIn).has_value()) << fatal;
         expect(sched.changeStateTo(lifecycle::State::INITIALISED).has_value());
         expect(sched.changeStateTo(lifecycle::State::RUNNING).has_value());
-        std::this_thread::sleep_for(5s);
+        for (const auto deadline = std::chrono::steady_clock::now() + 20s; sink._nSamplesProduced < 4U && std::chrono::steady_clock::now() < deadline;) { // the server publishes every 1.4 s
+            std::this_thread::sleep_for(10ms);
+        }
         std::println("stopping scheduler");
         gr::emit<message::Command::Set>(toScheduler, {{"state", std::string(magic_enum::enum_name(lifecycle::State::REQUESTED_STOP))}}, {.endpoint = block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+        for (const auto deadline = std::chrono::steady_clock::now() + 5s; sched.state() != lifecycle::State::STOPPED && std::chrono::steady_clock::now() < deadline;) { // the stop request is a message: the sink is read once the scheduler stopped
+            std::this_thread::sleep_for(10ms);
+        }
+        expect(sched.state() == lifecycle::State::STOPPED) << fatal;
 
-        expect(sink._nSamplesProduced == 4_i);
+        expect(ge(sink._nSamplesProduced, 4U)) << "updates from the server";
         std::println("sink received samples: {}", sink._samples);
 
         std::println("# CmwSourceBlock - finished");
-    };
+    } | std::tuple<std::integral_constant<scheduler::ExecutionPolicy, scheduler::ExecutionPolicy::multiThreaded>, std::integral_constant<scheduler::ExecutionPolicy, scheduler::ExecutionPolicy::multiThreadedBlocking>>{};
 };
 
 int main() { /* tests are statically executed */ }

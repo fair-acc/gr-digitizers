@@ -95,6 +95,7 @@ const boost::ut::suite OpenCmwTests = [] {
     "CmwLightClientGetLocal"_test = [] {
         std::println("# Test rda3 get/set - starting");
         Process rda3Server({"java", "-jar", "./DemoRda3Server.jar", "-cfg", "--cmw.rda3.transport.server.port=12345", "-sleep", "1500"});
+        expect(awaitTcpPort(12345, std::chrono::seconds(30))) << "the RDA3 server did not start" << fatal;
         using namespace opencmw;
         using namespace std::literals;
         const std::string DEVICE_NAME         = "GSITemplateDevice";
@@ -197,6 +198,7 @@ const boost::ut::suite OpenCmwTests = [] {
     "CmwLightClientSubscribeLocal"_test = [] {
         std::println("# test rda3 subscribe - starting");
         Process rda3Server({"java", "-jar", "./DemoRda3Server.jar", "-cfg", "--cmw.rda3.transport.server.port=12345", "-sleep", "1500"});
+        expect(awaitTcpPort(12345, std::chrono::seconds(30))) << "the RDA3 server did not start" << fatal;
         using namespace opencmw;
         using namespace std::literals;
         const std::string DEVICE_NAME         = "GSITemplateDevice";

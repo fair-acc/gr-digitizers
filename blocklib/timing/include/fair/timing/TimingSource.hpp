@@ -84,6 +84,7 @@ tags: [
     ConditionsType   _conditionProxies{};
     TimePoint        _startTime{};
     std::size_t      _publishedSamples = 0;
+    std::size_t      _nDroppedReported = 0UZ; // of `_timing.nDroppedEvents`
     std::uint8_t     _lastOutputState  = 0;
     std::uint8_t     _outputState      = 0;
     std::uint8_t     _nextOutputState  = 0;
@@ -116,8 +117,7 @@ tags: [
                     break;
                 }
                 if (waitResult > 0 || _periodicWake.load(std::memory_order_acquire)) {
-                    this->progress->incrementAndGet();
-                    this->progress->notify_all();
+                    this->notifyProgress();
                 }
             }
             _pollerRunning.store(false, std::memory_order_release);
@@ -303,10 +303,7 @@ tags: [
                             condition->setAcceptEarly(true);
                             condition->setAcceptConflict(true);
                             condition->setAcceptDelayed(true);
-                            condition->SigAction.connect([this](uint64_t id, uint64_t param, const saftlib::Time& deadline, const saftlib::Time& executed, uint16_t flags) {
-                                auto data = _timing.snoop_writer.reserve<gr::SpanReleasePolicy::ProcessAll>(1);
-                                data[0]   = Timing::Event{deadline.getTAI(), id, param, flags, executed.getTAI()};
-                            });
+                            condition->SigAction.connect([this](uint64_t id, uint64_t param, const saftlib::Time& deadline, const saftlib::Time& executed, uint16_t flags) { _timing.snoop(Timing::Event{deadline.getTAI(), id, param, flags, executed.getTAI()}); });
                             condition->setActive(true);
                             _conditionProxies[triggerMatcher].insert({triggerAction, std::move(condition)});
                             continue;
@@ -411,12 +408,12 @@ tags: [
 
     void addHwTriggerInfo(const std::uint64_t id, gr::property_map& tagMap) const { addHwTriggerInfo(id, tagMap, eventHwTrigger); }
 
-    gr::property_map eventToTag(const Timing::Event& event, const std::int64_t currentTime) {
+    gr::property_map eventToTag(const Timing::Event& event) {
         gr::property_map tagMap;
         gr::property_map meta;
         std::uint64_t    id = event.id();
         tagMap.emplace(tag::kTriggerTime, taiNsToUtcNs(event.time));
-        meta.emplace(tag::kLocalTime, static_cast<std::uint64_t>(currentTime));
+        meta.emplace(tag::kLocalTime, event.localTime);
         meta.emplace("TIMING-ID", id);
         meta.emplace("TIMING-PARAM", event.param());
         if (event.isIo) {
@@ -468,32 +465,39 @@ tags: [
     }
 
     [[nodiscard]] gr::work::Status processBulk(OutputSpanLike auto& outSpan) {
-        const auto timingEvents = _event_reader.get<SpanReleasePolicy::ProcessAll>();
+        if (const std::size_t nDropped = _timing.nDroppedEvents.load(std::memory_order_relaxed); nDropped > _nDroppedReported) {
+            gr::log::warning("{}: {} timing events dropped, the event ring was full because the output was not read ({} so far)", this->name.value, nDropped - _nDroppedReported, nDropped);
+            _nDroppedReported = nDropped;
+        }
+        auto timingEvents = _event_reader.get<SpanReleasePolicy::ProcessNone>();
         // publish to output port and message port
-        std::size_t  toPublish   = 0;
-        std::int64_t currentTime = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        std::size_t toPublish        = 0;
+        std::size_t nEventsPublished = 0;                          // an event that does not fit waits for the next call
+        const auto  fillOutputState  = [&](std::size_t nSamples) { // the output state for the next `nSamples` samples, as many as fit; returns how many
+            const std::size_t nFit = std::min(nSamples, outSpan.size() - toPublish);
+            if (nFit > 0) {
+                if (_nextOutputState != _outputState) {
+                    _lastOutputState = _nextOutputState;
+                    _outputState     = _nextOutputState;
+                }
+                std::ranges::fill(std::span(outSpan).subspan(toPublish, nFit), _outputState);
+                toPublish += nFit;
+            }
+            return nFit;
+        };
         for (const Timing::Event& event : timingEvents) {
-            gr::property_map timingTagMap = eventToTag(event, currentTime);
+            gr::property_map timingTagMap = eventToTag(event);
             addHwTriggerInfo(event.id(), timingTagMap);
-            // TODO: make stable against rounding errors by using global time difference instead of just between 2 events
             std::size_t samplesUntilCurrentEvent = 0;
             if (sample_rate != 0.0f) {
-                const auto eventDeltaNs  = (TimePoint(std::chrono::nanoseconds(event.time)) - _startTime).count();
-                const long publishedNs   = static_cast<long>(std::ceil(static_cast<double>(_publishedSamples + toPublish) / static_cast<double>(sample_rate) * 1e9));
-                const long missingNs     = std::max<long>(0, eventDeltaNs - publishedNs);
-                samplesUntilCurrentEvent = static_cast<size_t>(std::floor(static_cast<double>(missingNs) * static_cast<double>(sample_rate) * 1e-9));
-                if (samplesUntilCurrentEvent > 0) {
-                    if (_nextOutputState != _outputState) {
-                        _lastOutputState = _nextOutputState;
-                        _outputState     = _nextOutputState;
-                    }
-                    std::ranges::fill(std::span(outSpan).subspan(toPublish, samplesUntilCurrentEvent), _outputState);
-                    toPublish += samplesUntilCurrentEvent;
-                }
-                // If an event lands within the same sample slot, ensure one sample exists to attach the tag.
-                if (toPublish == 0) {
-                    outSpan[toPublish] = _outputState;
-                    toPublish++;
+                // the event's own sample is the last one not after it (sample k: k / sample_rate after the start); written already (a
+                // second event in it, or a late one), the tag goes on the newest sample written, one more if this call wrote none yet
+                const auto        eventDeltaNs = (TimePoint(std::chrono::nanoseconds(event.time)) - _startTime).count();
+                const auto        eventSample  = static_cast<std::size_t>(std::max(0.0, std::floor(static_cast<double>(eventDeltaNs) * static_cast<double>(sample_rate) * 1e-9)));
+                const std::size_t nextSample   = _publishedSamples + toPublish;
+                samplesUntilCurrentEvent       = eventSample >= nextSample ? eventSample - nextSample + 1UZ : (toPublish == 0UZ ? 1UZ : 0UZ);
+                if (fillOutputState(samplesUntilCurrentEvent) < samplesUntilCurrentEvent) {
+                    break;
                 }
 
                 const std::size_t taggedSampleAbs = _publishedSamples + toPublish - 1;
@@ -501,6 +505,9 @@ tags: [
                 const auto        offsetNs        = std::max<std::int64_t>(0, eventDeltaNs - taggedSampleNs);
                 timingTagMap.insert_or_assign(gr::tag::kTriggerOffset, static_cast<float>(offsetNs) * 1e-9f);
             } else { // sample_rate == 0.0f -> publish one sample per timing tag
+                if (toPublish == outSpan.size()) {
+                    break;
+                }
                 samplesUntilCurrentEvent = 1;
                 if (_nextOutputState != _outputState) {
                     _lastOutputState = _nextOutputState;
@@ -514,10 +521,12 @@ tags: [
                 outSpan[toPublish - 1] = _outputState + 1;
             }
             outSpan.publishTag(timingTagMap, toPublish - 1);
+            ++nEventsPublished;
             if (verbose_console) {
-                std::print("publishing tag, localtime: {}, {} samples before, then sample with tag {}\n", currentTime, samplesUntilCurrentEvent, timingTagMap);
+                std::print("publishing tag, localtime: {}, {} samples written up to the tagged one, tag {}\n", event.localTime, samplesUntilCurrentEvent, timingTagMap);
             }
         }
+        std::ignore = timingEvents.consume(nEventsPublished);
 
         // publish more samples if the last sample is further in the past than the maximum allowed latency
         if (sample_rate != 0.0f) {
@@ -525,15 +534,7 @@ tags: [
             const long publishedNs = static_cast<long>(std::ceil(static_cast<double>(_publishedSamples + toPublish) / static_cast<double>(sample_rate) * 1e9));
             const auto catchUpNs   = (now - _startTime).count() - static_cast<long>(max_delay) - publishedNs;
             if (catchUpNs > 0) {
-                auto samplesUntilCurrentEvent = static_cast<size_t>(std::floor(static_cast<double>(catchUpNs) * static_cast<double>(sample_rate) * 1e-9));
-                if (samplesUntilCurrentEvent > 0) {
-                    if (_nextOutputState != _outputState) {
-                        _lastOutputState = _nextOutputState;
-                        _outputState     = _nextOutputState;
-                    }
-                    std::ranges::fill(std::span(outSpan).subspan(toPublish, samplesUntilCurrentEvent), _outputState);
-                    toPublish += samplesUntilCurrentEvent;
-                }
+                std::ignore = fillOutputState(static_cast<size_t>(std::floor(static_cast<double>(catchUpNs) * static_cast<double>(sample_rate) * 1e-9)));
             }
         }
 
