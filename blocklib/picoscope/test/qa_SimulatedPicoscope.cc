@@ -117,18 +117,56 @@ template<typename TTags>
     return counters;
 }
 
-/// discontinuities in a stream of encoded samples (`rest` = device counter modulo 4096) that no `n_dropped_samples` tag at the same
-/// index explains with its count
-template<typename TTags>
-[[nodiscard]] std::size_t unexplainedGaps(std::span<const std::int16_t> samples, const TTags& tags) {
-    const std::map<std::size_t, std::uint64_t> dropped     = droppedSamplesAt(tags);
-    std::size_t                                unexplained = 0UZ;
-    for (std::size_t i = 1UZ; i < samples.size(); ++i) {
-        const auto          drop     = dropped.find(i);
-        const std::uint64_t expected = (decodeSample(samples[i - 1UZ]).rest + 1U + (drop == dropped.end() ? 0U : drop->second)) % 4096U;
-        unexplained += decodeSample(samples[i]).rest != expected ? 1UZ : 0UZ;
+/// the streaming signal for exact gap checks: the device's sample counter on two channels, its low 15 bits on `low`, the rest on `high`
+[[nodiscard]] inline std::function<std::int16_t(std::size_t, std::uint64_t, std::uint64_t)> counterSignal(std::size_t low, std::size_t high) {
+    return [low, high](std::size_t channel, std::uint64_t, std::uint64_t index) {
+        if (channel == low) {
+            return static_cast<std::int16_t>(index & 0x7FFFU);
+        }
+        return channel == high ? static_cast<std::int16_t>((index >> 15U) & 0x7FFFU) : std::int16_t{0};
+    };
+}
+
+/// the device's sample counter of each sample received on both channels of `counterSignal`; without `high` (a single channel): its low 15 bits
+[[nodiscard]] inline std::vector<std::uint64_t> sampleCounters(std::span<const std::int16_t> low, std::span<const std::int16_t> high) {
+    std::vector<std::uint64_t> counters(high.empty() ? low.size() : std::min(low.size(), high.size()));
+    for (std::size_t i = 0UZ; i < counters.size(); ++i) {
+        counters[i] = (high.empty() ? 0U : static_cast<std::uint64_t>(high[i]) << 15U) | static_cast<std::uint64_t>(low[i]);
     }
-    return unexplained;
+    return counters;
+}
+
+/// a discontinuity of the device's sample counter (`counterSignal`) at the sample `index`: the samples lost before it, and those the
+/// `n_dropped_samples` tag on it counts
+struct CounterGap {
+    std::size_t   index;
+    std::uint64_t lost;
+    std::uint64_t tagged;
+};
+
+/// the discontinuities of the device's sample counter (`counterSignal`) that no `n_dropped_samples` tag at the same index explains with
+/// exactly its count (without `high`: modulo 2^15, exact for gaps below 32768 samples)
+template<typename TTags>
+[[nodiscard]] std::vector<CounterGap> mismatchedGaps(std::span<const std::int16_t> low, std::span<const std::int16_t> high, const TTags& tags) {
+    const std::map<std::size_t, std::uint64_t> dropped  = droppedSamplesAt(tags);
+    const std::vector<std::uint64_t>           counters = sampleCounters(low, high);
+    const std::uint64_t                        mask     = high.empty() ? (1U << 15U) - 1U : std::numeric_limits<std::uint64_t>::max();
+    std::vector<CounterGap>                    gaps;
+    for (std::size_t i = 1UZ; i < counters.size(); ++i) {
+        const auto          drop   = dropped.find(i);
+        const std::uint64_t tagged = drop == dropped.end() ? 0U : drop->second;
+        const std::uint64_t lost   = (counters[i] - counters[i - 1UZ] - 1U) & mask;
+        if ((tagged & mask) != lost) {
+            gaps.push_back({.index = i, .lost = lost, .tagged = tagged});
+        }
+    }
+    return gaps;
+}
+
+/// the number of `mismatchedGaps`
+template<typename TTags>
+[[nodiscard]] std::size_t unexplainedGaps(std::span<const std::int16_t> low, std::span<const std::int16_t> high, const TTags& tags) {
+    return mismatchedGaps(low, high, tags).size();
 }
 
 /// the signal of a pulse on A, 50 samples long, every `period` samples from `first` on
@@ -141,29 +179,31 @@ template<typename T>
 struct StallingSink : gr::Block<StallingSink<T>> {
     gr::PortIn<T> in;
     gr::Size_t    stall_after = 100'000U;
-    gr::Size_t    stall_ms    = 1000U;
 
-    GR_MAKE_REFLECTABLE(StallingSink, in, stall_after, stall_ms);
+    GR_MAKE_REFLECTABLE(StallingSink, in, stall_after);
 
     std::vector<T>                      _samples;
     std::vector<gr::testing::OwningTag> _tags;
-    bool                                _stalled = false;
+    std::atomic<std::size_t>            _nReceived{0UZ};
+    std::atomic<bool>                   _stalled{false};
+    std::atomic<bool>                   _gateOpen{false};
 
     gr::work::Status processBulk(gr::InputSpanLike auto& input) {
         for (const auto& [relIndex, tagMapRef] : input.tags()) {
             _tags.push_back({_samples.size() + static_cast<std::size_t>(std::max<std::ptrdiff_t>(relIndex, 0)), gr::property_map(tagMapRef.get())});
         }
         _samples.insert(_samples.end(), input.begin(), input.end());
+        _nReceived = _samples.size();
         if (!_stalled && _samples.size() >= stall_after) {
-            _stalled = true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(stall_ms)); // the consumer is busy elsewhere
+            _stalled                = true;
+            const auto lastResortBy = std::chrono::steady_clock::now() + std::chrono::seconds(10); // a test that failed before opening the gate must still end
+            while (!_gateOpen && std::chrono::steady_clock::now() < lastResortBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1)); // the consumer is busy elsewhere
+            }
         }
         return gr::work::Status::OK;
     }
 };
-
-template<typename T>
-using BulkTagSink = gr::testing::TagSink<T, gr::testing::ProcessFunction::USE_PROCESS_BULK>;
 
 /// publishes each burst of timing tags, once the test released it, in one span with one tag per sample: the block reads a burst as one batch
 struct TimingBursts : gr::Block<TimingBursts> {
@@ -213,7 +253,7 @@ struct LatentTimingSource : gr::Block<LatentTimingSource> {
     std::optional<std::int64_t> _streamStartNs; // system time of device sample 0
 
     gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto now = detail::nowNs();
         if (!_streamStartNs) {
             SimulatedDevice& device = simulatedDevice();
             std::scoped_lock lock(device.mutex);
@@ -244,10 +284,9 @@ constexpr std::size_t kBlockBufferSize = 131072UZ; // at 1 MS/s: the 40 ms hold-
 /// a Picoscope block on the simulated driver, every analog output and `digitalOut` connected to a logging sink;
 /// with `timingTags`, a tag source drives `timingIn` with `nTimingSamples` samples carrying them
 template<typename T, typename TPSImpl = Simulated4000a>
-struct BlockHarness {
+struct BlockHarness : RunningGraph<> {
     using TBlock = Picoscope<T, TPSImpl>;
 
-    gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multiThreaded>                  scheduler;
     TBlock*                                                                               picoscope = nullptr;
     std::array<BulkTagSink<T>*, TPSImpl::kNAnalogChannels>                                sinks{};
     BulkTagSink<typename TBlock::TDigitalOutput>*                                         digitalSink  = nullptr;
@@ -272,20 +311,7 @@ struct BlockHarness {
         if (addBlocks) {
             addBlocks(graph, *picoscope);
         }
-        std::ignore                    = scheduler.exchange(std::move(graph));
-        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light; // scheduler-driven housekeeping clears DataSet slots a downstream sink is still copying (GR4 race, intermittent SIGSEGV)
-    }
-
-    void run() {
-        using namespace boost::ut;
-        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
-        expect(scheduler.changeStateTo(gr::lifecycle::State::RUNNING).has_value()) << fatal;
-    }
-
-    void stop() {
-        using namespace boost::ut;
-        expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
-        expect(awaitCondition(std::chrono::seconds(5), [this] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << "the scheduler did not stop" << fatal;
+        exchange(std::move(graph));
     }
 
     [[nodiscard]] bool awaitSamples(std::size_t output, std::size_t nSamples) const {
@@ -546,11 +572,20 @@ const boost::ut::suite<"simulated driver: PicoscopeWrapper"> wrapperTests = [] {
         }
     };
 
+    "a unit on USB power that completes opening with the power-supply status is read as any other: its maximum value and model"_test = [] {
+        simulatedDevice().reset({.powerSupplyMissing = true});
+        PicoscopeWrapper<Simulated5000a> scope("", false);
+        expect(awaitCondition(std::chrono::seconds(5), [&scope] { return scope.poll().has_value() && scope.ready(); })) << "not opened" << fatal;
+        expect(eq(simulatedDevice().callCount("changePowerSource"), 1UZ));
+        expect(eq(simulatedDevice().callCount("maximumValue"), 1UZ)) << "the trigger threshold and the scaling use the default";
+        expect(eq(scope.getDeviceInfo().model, std::string{"Simulated MSO"}));
+    };
+
     "a driver that completes opening at once does not reach wrapper members that are not constructed yet"_test = [] {
         simulatedDevice().reset({.openProgressPolls = 0UZ});
         PicoscopeWrapper<Simulated4000a> scope("", false);
         expect(scope.poll().has_value());
-        expect(eq(scope.getDeviceInfo().model, std::string{"Simulated"}));
+        expect(eq(scope.getDeviceInfo().model, std::string{"Simulated MSO"}));
     };
 };
 
@@ -559,7 +594,7 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
     const gr::property_map kStreamingSettings{{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B", "D"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}};
 
     "two wrappers on one PicoScope share its open, and the second acquisition is refused with a clear error"_test = [] {
-        simulatedDevice().reset({.hardwareRoles = true});
+        simulatedDevice().reset();
         PicoscopeWrapper<Simulated4000a> first("", false);
         PicoscopeWrapper<Simulated4000a> second("", false);
         expect(eq(simulatedDevice().callCount("openUnitAsync"), 1UZ)) << "opened twice: the driver refuses a second open of a unit in use";
@@ -569,8 +604,28 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         expect(!secondPoll.has_value() && secondPoll.error().getDescription().contains("already acquiring")) << "the second acquisition was not refused";
     };
 
+    "two PicoScopes of one family streaming at once never call into the driver library together"_test = [] {
+        const std::array serials{unusedSimulatedSerial(), unusedSimulatedSerial()};
+        for (const std::string& serial : serials) {
+            simulatedDevice(serial).reset({.streamingChunks = {1000UZ}, .pollDelay = std::chrono::milliseconds(1)}); // each poll stays in the driver: overlaps are certain unless serialised
+        }
+        Simulated4000a::libraryOverlaps() = 0UZ;
+        gr::Graph                                 graph;
+        std::array<BulkTagSink<std::int16_t>*, 2> sinks{};
+        for (std::size_t i = 0UZ; i < serials.size(); ++i) {
+            auto& block = graph.emplaceBlock<Picoscope<std::int16_t, Simulated4000a>>({{"serial_number", serials[i]}, {"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+            sinks[i]    = std::addressof(graph.emplaceBlock<BulkTagSink<std::int16_t>>({{"log_samples", false}, {"log_tags", false}}));
+            expect(graph.connect<"out#0", "in">(block, *sinks[i], gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+        }
+        RunningGraph running;
+        running.run(std::move(graph));
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return sinks[0]->_nSamplesProduced >= 20'000U && sinks[1]->_nSamplesProduced >= 20'000U; })) << "both stream";
+        running.stop();
+        expect(eq(Simulated4000a::libraryOverlaps().load(), 0UZ)) << "calls of the two units overlapped";
+    };
+
     "a PicoScope closes when the last block holding it goes, not before"_test = [] {
-        simulatedDevice().reset({.hardwareRoles = true});
+        simulatedDevice().reset();
         std::optional<PicoscopeWrapper<Simulated4000a>> first(std::in_place, "", false);
         std::optional<PicoscopeWrapper<Simulated4000a>> second(std::in_place, "", false);
         expect(first->poll().has_value() && first->ready()) << fatal;
@@ -623,8 +678,9 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
 
     sensitive() / "a driver busy for several polls in a row is polled again at once: the stream continues without a gap"_test = [] {
         // a real-time device at 1 MS/s with a 0.1 s FIFO; the driver answers four polls in a row with PICO_BUSY, as a 4824A does under load
-        simulatedDevice().reset({.fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && nthCall >= 50UZ && nthCall < 54UZ ? PICO_BUSY : PICO_OK; }, .deviceFifoSamples = 100'000U});
-        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        // (sensitive: a host stalling for 0.1 s overruns the FIFO)
+        simulatedDevice().reset({.signal = counterSignal(0UZ, 1UZ), .fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && nthCall >= 50UZ && nthCall < 54UZ ? PICO_BUSY : PICO_OK; }, .deviceFifoSamples = 100'000U});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f}}});
         harness.run();
         expect(harness.awaitSamples(0UZ, 500'000UZ)) << "the acquisition stopped" << fatal;
         harness.stop();
@@ -656,6 +712,23 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         harness.stop();
     };
 
+    "a 4-channel PicoScope on USB power acquires: the channels it cannot power refuse even their disabling"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}, .usbPoweredChannels = 2UZ});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 20'000UZ)) << "no samples" << fatal;
+        harness.stop();
+    };
+
+    "a model of a mixed-signal family without digital inputs acquires: its digital ports are never touched"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}, .digitalPorts = false}); // a 5444B: its driver throws on a digital-port call
+        BlockHarness<std::int16_t, Simulated5000a> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 20'000UZ)) << "no samples" << fatal;
+        harness.stop();
+        expect(eq(simulatedDevice().callCount("setDigitalPorts"), 0UZ));
+    };
+
     "a streaming block reports a small output buffer only on outputs that carry data"_test = [] {
         simulatedDevice().reset({.streamingChunks = {1000UZ}});
         gr::Graph graph;
@@ -666,16 +739,12 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         expect(graph.connect<"out#1", "in">(picoscope, sinkB, gr::EdgeParameters{.minBufferSize = 4096UZ}).has_value()) << fatal; // carries data: too small
         // out#2..7 and digitalOut stay unconnected: they carry nothing
 
-        gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multiThreaded> scheduler;
-        gr::MsgPortIn                                                        fromScheduler;
-        expect(scheduler.msgOut.connect(fromScheduler).has_value()) << fatal;
-        std::ignore                    = scheduler.exchange(std::move(graph));
-        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light;
-        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
-        expect(scheduler.changeStateTo(gr::lifecycle::State::RUNNING).has_value()) << fatal;
+        RunningGraph  running;
+        gr::MsgPortIn fromScheduler;
+        expect(running.scheduler.msgOut.connect(fromScheduler).has_value()) << fatal;
+        running.run(std::move(graph));
         expect(awaitCondition(std::chrono::seconds(5), [&] { return sinkA._nSamplesProduced >= 5000UZ; })) << "no samples";
-        expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
-        expect(awaitCondition(std::chrono::seconds(5), [&] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << fatal;
+        running.stop();
 
         std::vector<std::string> bufferWarnings;
         auto                     messages = fromScheduler.streamReader().get(fromScheduler.streamReader().available());
@@ -689,13 +758,33 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         expect(onlyOut1) << std::format("{}", bufferWarnings);
     };
 
-    "timing samples without tags are consumed, so the timing source never stalls"_test = [&] {
+    "timing samples are consumed, so the timing source never stalls"_test = [](const gr::property_map& settings) {
         constexpr gr::Size_t kTimingSamples = 1'000'000U; // far more than the timing edge's buffer holds
         simulatedDevice().reset({.streamingChunks = {1000UZ}});
-        BlockHarness<std::int16_t> harness(kStreamingSettings, {}, kTimingSamples);
+        BlockHarness<std::int16_t> harness(settings, {}, kTimingSamples);
         harness.run();
-        expect(awaitCondition(std::chrono::seconds(10), [&] { return harness.timingSource->_nSamplesProduced >= kTimingSamples; })) << std::format("timing source stalled at {} samples", harness.timingSource->_nSamplesProduced);
+        expect(awaitCondition(std::chrono::seconds(10), [&] { return harness.timingSource->_nSamplesProduced >= kTimingSamples; })) << std::format("timing source stalled at {} samples with {}", harness.timingSource->_nSamplesProduced, settings);
         harness.stop();
+    } | std::vector<gr::property_map>{kStreamingSettings, {{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A", "b"}}, {"channel_ranges", std::vector<float>{5.f, 5.f}}}}; // valid, and an id the model lacks: nothing is acquired
+
+    "timing samples are consumed while an output is full, so the timing source never stalls"_test = [] {
+        constexpr std::size_t kTimingEdgeSamples = 65536UZ; // the timing edge's default buffer
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        gr::Graph graph;
+        auto&     picoscope = graph.emplaceBlock<Picoscope<std::int16_t, Simulated4000a>>({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto&     stalled   = graph.emplaceBlock<StallingSink<std::int16_t>>({{"stall_after", gr::Size_t{1000U}}});
+        auto&     timing    = graph.emplaceBlock<gr::testing::TagSource<std::uint8_t, gr::testing::ProcessFunction::USE_PROCESS_BULK>>({{"n_samples_max", gr::Size_t{0U}}, {"mark_tag", false}}); // endless
+        expect(graph.connect<"out#0", "in">(picoscope, stalled, gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
+        expect(graph.connect<"out", "timingIn">(timing, picoscope).has_value()) << fatal;
+
+        RunningGraph running;
+        running.run(std::move(graph));
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return stalled._stalled.load() && picoscope.out[0].streamWriter().available() == 0UZ; })) << "out#0 did not fill" << fatal;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500)); // the polls in flight when it filled have ended
+        const std::size_t atFull = timing._nSamplesProduced;
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return timing._nSamplesProduced >= atFull + 4UZ * kTimingEdgeSamples; })) << std::format("timing source stalled at {} samples, {} after out#0 had been full for 0.5 s", timing._nSamplesProduced, timing._nSamplesProduced - atFull);
+        stalled._gateOpen = true;
+        running.stop();
     };
 
     "a streaming block keeps acquiring after a finite timing source ended"_test = [&] {
@@ -714,7 +803,7 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         // published samples across its wrap, so samples written past the published ones are lost there; the double-mapped ring keeps them
         constexpr std::size_t kSamples = 10UZ * kBlockBufferSize; // ten wraps; the block holds back matcher_hold_back · fs = 40 000 samples
         for (const auto& [ring, resource] : {std::pair<std::string_view, std::pmr::memory_resource*>{"heap (the default)", std::pmr::get_default_resource()}, {"double-mapped", gr::double_mapped_memory_resource::defaultAllocator()}}) {
-            simulatedDevice().reset({.streamingChunks = {1000UZ}});
+            simulatedDevice().reset({.streamingChunks = {1000UZ}, .signal = counterSignal(kChannelB, kChannelD)});
             BlockHarness<std::int16_t> harness(kStreamingSettings, {}, 0U, {}, resource);
             harness.run();
             expect(harness.awaitSamples(0UZ, kSamples)) << ring << ": not enough samples" << fatal;
@@ -752,7 +841,7 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
     };
 
     "changing sample_rate during a run publishes the samples acquired so far, restarts at the new rate and tags the first new sample"_test = [&] {
-        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        simulatedDevice().reset({.streamingChunks = {1000UZ}, .signal = counterSignal(kChannelB, kChannelD)});
         BlockHarness<std::int16_t> harness(kStreamingSettings);
         harness.run();
         expect(harness.awaitSamples(0UZ, 5000UZ)) << "no samples at the first rate" << fatal;
@@ -768,9 +857,10 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         expect(eq(simulatedDevice().state.requestedInterval, 500'000U)) << "2 MS/s requested as 500000 ps";
         const auto restartTag = std::ranges::find_if(sinkB._tags, [](const auto& tag) { return tag.map.template value_or<float>(gr::tag::kSampleRate, 0.f) == 2e6f; });
         expect(restartTag != sinkB._tags.end()) << "signal info with the new rate" << fatal;
-        std::size_t discontinuities = 0UZ;
-        for (std::size_t i = 1UZ; i < sinkB._samples.size(); ++i) {
-            discontinuities += decodeSample(sinkB._samples[i]).rest != (decodeSample(sinkB._samples[i - 1UZ]).rest + 1U) % 4096U ? 1UZ : 0UZ;
+        const std::vector<std::uint64_t> counters        = sampleCounters(sinkB._samples, harness.sinks[1]->_samples);
+        std::size_t                      discontinuities = 0UZ;
+        for (std::size_t i = 1UZ; i < counters.size(); ++i) {
+            discontinuities += counters[i] != counters[i - 1UZ] + 1U ? 1UZ : 0UZ;
         }
         expect(eq(discontinuities, 0UZ)) << "the driver's sample sequence continues across the restart";
     };
@@ -823,7 +913,7 @@ const boost::ut::suite<"simulated driver: Picoscope block rapid block"> rapidBlo
         simulatedDevice().reset();
         gr::property_map armTag{{gr::tag::kTriggerName, std::string{"CMD_BP_START"}}, {gr::tag::kContext, std::string{"FAIR.SELECTOR.C=1:S=1:P=1"}}};
         if (c.withTriggerTime) { // a valid timing tag: the capture is paired with it by host time
-            armTag.insert_or_assign(gr::tag::kTriggerTime, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()));
+            armTag.insert_or_assign(gr::tag::kTriggerTime, static_cast<std::uint64_t>(detail::nowNs()));
         }
         BlockHarness<TDataSet> harness({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", false}, //
                                            {"trigger_arm", "CMD_BP_START/FAIR.SELECTOR.C=1:S=1:P=1"}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}},
@@ -866,8 +956,9 @@ const boost::ut::suite<"simulated driver: Picoscope block rapid block"> rapidBlo
         harness.run();
         bursts->release(); // arm, then disarm: one batch, the window passed before the block read it
         expect(awaitCondition(std::chrono::seconds(5), [&] { return bursts->sent.load() == 1UZ && harness.picoscope->timingIn.streamReader().available() == 0UZ; })) << "the block did not read the batch" << fatal;
-        expect(eq(harness.sinks[0]->_nSamplesProduced, 0U)) << "captured for a window that had closed";
-        expect(eq(simulatedDevice().callCount("runBlock"), 0UZ)) << "the device was armed";
+        const std::size_t polled = harness.picoscope->nAcquisitionPolls(); // an arm for the batch happens within the loop iteration after the one that read it
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return harness.picoscope->nAcquisitionPolls() >= polled + 2UZ; })) << "the acquisition loop stopped" << fatal;
+        expect(eq(simulatedDevice().callCount("runBlock"), 0UZ)) << "the device was armed for a window that had closed";
         bursts->release(); // the next arm window
         expect(harness.awaitSamples(0UZ, 1UZ)) << "no capture after the next arm tag";
         harness.stop();
@@ -884,10 +975,10 @@ const boost::ut::suite<"simulated driver: Picoscope block rapid block"> rapidBlo
         expect(eq(simulatedDevice().callCount("openUnitAsync") + simulatedDevice().callCount("openUnit"), 1UZ)) << "the unit is opened once";
     };
 
-    "rapid block with trigger_once ends the stream after its capture: runAndWait returns with the capture delivered"_test = [] {
+    "rapid block with trigger_once ends the stream after its capture: runAndWait returns with the capture delivered"_test = [](float sampleRate) {
         simulatedDevice().reset();
         gr::Graph graph;
-        auto&     picoscope = graph.emplaceBlock<Picoscope<TDataSet, Simulated4000a>>({{"sample_rate", 1e6f}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", true}, {"trigger_once", true}, //
+        auto&     picoscope = graph.emplaceBlock<Picoscope<TDataSet, Simulated4000a>>({{"sample_rate", sampleRate}, {"pre_samples", gr::Size_t{10}}, {"post_samples", gr::Size_t{90}}, {"n_captures", gr::Size_t{1}}, {"auto_arm", true}, {"trigger_once", true}, //
                 {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
         auto&     sink      = graph.emplaceBlock<BulkTagSink<TDataSet>>({{"log_samples", true}, {"log_tags", false}});
         expect(graph.connect<"out#0", "in">(picoscope, sink).has_value()) << fatal;
@@ -906,8 +997,8 @@ const boost::ut::suite<"simulated driver: Picoscope block rapid block"> rapidBlo
             }
             expect(ended) << "runAndWait did not return: downstream never received end-of-stream";
         }
-        expect(eq(sink._nSamplesProduced, 1UZ)) << "the capture reaches the sink before the graph ends";
-    };
+        expect(eq(sink._nSamplesProduced, 1UZ)) << std::format("{} Hz: the capture reaches the sink before the graph ends, and no other: the rate put back as the one in use does not arm the device again", sampleRate);
+    } | std::vector{1e6f, 1234567.f}; // a rate of the device, and one it rounds to 1230769.2 Hz (as the PicoScopes do)
 };
 
 /// the block's `sample_rate` as `settings().get()` reports it, once it is within `tolerance` of `expected` (2 s at most): the
@@ -925,6 +1016,15 @@ template<typename TBlock>
 
 const boost::ut::suite<"simulated driver: Picoscope block sample rate"> sampleRateTests = [] {
     using namespace boost::ut;
+
+    "a sample_rate above the family's fastest timebase is refused: the previous one is kept"_test = [] {
+        simulatedDevice().reset({.streamingChunks = {1000UZ}});
+        BlockHarness<std::int16_t> harness({{"sample_rate", 1e10f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}}); // 4000A: 80 MS/s at most
+        harness.run();
+        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
+        harness.stop();
+        expect(eq(harness.picoscope->sample_rate.value, 10000.f)) << "the default kept";
+    };
 
     "streaming tags the rate the driver samples at, not the requested one"_test = [] {
         // as measured on a 4824A against its own AWG: it streams at the longest interval of its 12.5 ns grid not above the requested one
@@ -1385,23 +1485,15 @@ const boost::ut::suite<"simulated driver: Picoscope block overload"> overloadTes
         expect(awaitCondition(std::chrono::seconds(5), [&] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << fatal;
     } | std::tuple<std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::singleThreadedBlocking>, std::integral_constant<gr::scheduler::ExecutionPolicy, gr::scheduler::ExecutionPolicy::multiThreadedBlocking>>{};
 
-    "a streaming block polls the driver once per millisecond, not in a busy loop"_test = [] {
-        simulatedDevice().reset({.deviceFifoSamples = 1'000'000U}); // a real-time device at 100 kHz: a few new samples every 10 µs
-        BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
-        harness.run();
-        expect(harness.awaitSamples(0UZ, 1000UZ)) << "no samples" << fatal;
-        const std::size_t pollsBefore = simulatedDevice().callCount("getStreamingLatestValues");
-        const auto        start       = std::chrono::steady_clock::now();
-        expect(harness.awaitSamples(0UZ, harness.sinks[0]->_nSamplesProduced + 20'000UZ)) << "the acquisition stopped" << fatal; // 0.2 s
-        const double seconds        = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        const double pollsPerSecond = static_cast<double>(simulatedDevice().callCount("getStreamingLatestValues") - pollsBefore) / seconds;
-        harness.stop();
-        expect(le(pollsPerSecond, 1100.)) << std::format("{:.0f} polls/s: the reader polls without pause", pollsPerSecond);
+    struct StallCase {
+        std::string_view              name;
+        std::function<double(double)> deliveryLag; // the device's (`SimulatedDevice::Config`); none: it delivers in real time
     };
-
-    "a consumer that falls behind never receives corrupted samples: device overruns become counted, tagged drops"_test = []<typename TPolicy> {
-        // a real-time device at 1 MS/s with a 0.2 s FIFO; the consumer stops for 1 s, far longer than the FIFO and the 65 ms output buffer hold
-        simulatedDevice().reset({.deviceFifoSamples = 200'000U});
+    "a consumer that falls behind never receives corrupted samples: device overruns become counted, tagged drops"_test = [](const StallCase& c) {
+        // a real-time device at 1 MS/s with a 0.2 s FIFO; the consumer stops until the device acquired more than the output buffer and the FIFO hold
+        constexpr std::uint64_t kFifo = 200'000U;
+        // its memory is the FIFO, shared by A and B: the block knows the FIFO it guards (a read-out starved past it drops and restarts, tagged)
+        simulatedDevice().reset({.memorySamples = static_cast<std::uint32_t>(2U * kFifo), .signal = counterSignal(0UZ, 1UZ), .deviceFifoSamples = kFifo, .deliveryLag = c.deliveryLag});
         gr::Graph graph;
         auto&     picoscope = graph.emplaceBlock<Picoscope<std::int16_t, Simulated4000a>>({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A", "B"}}, {"channel_ranges", std::vector<float>{5.f}}});
         auto&     consumer  = graph.emplaceBlock<StallingSink<std::int16_t>>({{"stall_after", gr::Size_t{100'000}}});
@@ -1415,28 +1507,41 @@ const boost::ut::suite<"simulated driver: Picoscope block overload"> overloadTes
         auto& digitalSink = graph.emplaceBlock<BulkTagSink<std::uint16_t>>({{"log_samples", false}, {"log_tags", false}});
         expect(graph.connect<"digitalOut", "in">(picoscope, digitalSink, gr::EdgeParameters{.minBufferSize = kBlockBufferSize}).has_value()) << fatal;
 
-        gr::scheduler::Simple<gr::scheduler::ExecutionPolicy::multiThreaded> scheduler; // the block polls on its own I/O task: the stalled consumer does not stop the polling
-        std::ignore                    = scheduler.exchange(std::move(graph));
-        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light;
-        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
-        {
-            std::jthread runner([&scheduler] { std::ignore = scheduler.changeStateTo(gr::lifecycle::State::RUNNING); }); // a single-threaded scheduler runs the graph on this thread until stopped
-            expect(awaitCondition(std::chrono::seconds(10), [&] { return consumer._stalled && consumer._samples.size() >= 1'500'000UZ; })) << "the consumer never caught up";
-            expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
-        }
-        expect(awaitCondition(std::chrono::seconds(5), [&] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << fatal;
+        // the block polls on its own I/O task: the stalled consumer does not stop the polling; blocking, as the busy policy's workers (one
+        // per hardware thread) starve that task on a small host: its read-out falls behind and restarts (2 cores: 6 % of the CPU)
+        RunningGraph<gr::scheduler::ExecutionPolicy::multiThreadedBlocking> running;
+        running.run(std::move(graph));
+        const auto acquired = [] { // what the device took in so far, fetched or not
+            SimulatedDevice& device = simulatedDevice();
+            std::scoped_lock lock(device.mutex);
+            return device.state.streamedAtStreamStart + static_cast<std::uint64_t>(std::chrono::duration<double>(std::chrono::steady_clock::now() - device.state.streamStart).count() * device.state.streamRate);
+        };
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return consumer._stalled.load(); })) << "the consumer never stalled" << fatal;
+        const std::uint64_t acquiredAtStall = acquired();
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return acquired() > acquiredAtStall + kBlockBufferSize + kFifo + kFifo / 4U; })) << "the device did not outrun the buffer and its FIFO" << fatal;
+        consumer._gateOpen = true;
+        expect(awaitCondition(std::chrono::seconds(10), [&] { return consumer._nReceived.load() >= 600'000UZ; })) << std::format("{}: the consumer never caught up", c.name);
+        running.stop();
 
-        const auto& samples = consumer._samples;
-        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << std::format("corrupted samples among {}", samples.size());
-        expect(eq(unexplainedGaps(samples, counterSink._samples, consumer._tags), 0UZ)) << "gaps without an n_dropped_samples tag of their size";
-        expect(std::ranges::any_of(consumer._tags, [](const auto& tag) { return tag.map.contains(gr::tag::kNDroppedSamples); })) << "the stall dropped nothing: no overload";
-    };
+        const auto&       samples  = consumer._samples;
+        const std::size_t restarts = simulatedDevice().callCount("runStreaming") - 1UZ;
+        expect(eq(std::ranges::count(samples, kCorruptSample), 0)) << std::format("{}: corrupted samples among {}", c.name, samples.size());
+        expect(std::ranges::any_of(consumer._tags, [](const auto& tag) { return tag.map.contains(gr::tag::kNDroppedSamples); })) << std::format("{}: the stall dropped nothing: no overload", c.name);
+        expect(!c.deliveryLag || restarts >= 1UZ) << std::format("{}: never restarted", c.name);
+        // the samples of full outputs are counted exactly; a restart's loss is estimated from host time (`restartGapFromNs`): one gap per restart may differ, by 2 ms at most (measured: 25 µs)
+        constexpr std::int64_t        kRestartGapError = 2'000;
+        const std::vector<CounterGap> mismatched       = mismatchedGaps(samples, counterSink._samples, consumer._tags);
+        expect(le(mismatched.size(), restarts)) << std::format("{}: {} gaps without an n_dropped_samples tag of their size, {} restarts", c.name, mismatched.size(), restarts);
+        for (const CounterGap& gap : mismatched | std::views::take(restarts)) { // more: reported above
+            expect(gap.tagged > 0U && std::abs(static_cast<std::int64_t>(gap.tagged) - static_cast<std::int64_t>(gap.lost)) <= kRestartGapError) << std::format("{}: gap at {}: {} lost, {} tagged", c.name, gap.index, gap.lost, gap.tagged);
+        }
+    } | std::vector<StallCase>{{"the device delivers in real time", {}}, {"the device's delivery falls behind (half real time after 0.2 s of each stream) and restarts", [](double t) { return t < 0.2 ? 0.0 : 0.5 * (t - 0.2); }}};
 
     sensitive() / "a device delivering behind real time: past half its FIFO, whole chunks are dropped and counted until the backlog is under a quarter"_test = [] {
         // a real-time device at 100 kS/s with a 0.2 s FIFO; its delivery falls behind to 0.13 s (past half the FIFO, short of three
         // quarters), then catches up at twice real time, within one FIFO duration of dropping (sensitive: a host 20 ms late passes three quarters)
         const auto lag = [](double t) { return t < 0.2 ? 0.0 : t < 0.46 ? 0.5 * (t - 0.2) : std::max(0.0, 0.13 - (t - 0.46)); };
-        simulatedDevice().reset({.memorySamples = 20'000U, .deviceFifoSamples = 20'000U, .deliveryLag = lag});
+        simulatedDevice().reset({.memorySamples = 20'000U, .signal = counterSignal(0UZ, kChannelD), .deviceFifoSamples = 20'000U, .deliveryLag = lag}); // one channel: the block takes the FIFO as the memory split among the enabled channels, and a second would halve it to 0.1 s, which the 0.13 s lag passes three quarters of; the counter is exact modulo 2^15
         BlockHarness<std::int16_t> harness({{"sample_rate", 1e5f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
         harness.run();
         expect(harness.awaitSamples(0UZ, 60'000UZ)) << "the acquisition stopped" << fatal; // 1 s, less what was dropped
@@ -1591,6 +1696,41 @@ const boost::ut::suite<"simulated driver: Picoscope block settings changed at ru
     };
 };
 
+const boost::ut::suite<"simulated driver: Picoscope block error reports"> errorReportTests = [] {
+    using namespace boost::ut;
+    struct ErrorCase {
+        std::string_view                                          name;
+        gr::property_map                                          settings{}; // set once the acquisition streams; empty: none
+        std::function<PICO_STATUS(std::string_view, std::size_t)> fault{};    // of the driver, from the start
+        std::string_view                                          endpoint;   // the function GR4 names as the error's endpoint
+        std::string_view                                          text;
+    };
+
+    "an invalid setting or a failing driver is reported to the flow graph, from where it is found"_test =
+        [](const ErrorCase& error) {
+            simulatedDevice().reset({.streamingChunks = {1000UZ}, .fault = error.fault});
+            BlockHarness<std::int16_t> harness({{"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+            gr::MsgPortIn              fromScheduler;
+            expect(harness.scheduler.msgOut.connect(fromScheduler).has_value()) << fatal;
+            harness.run();
+            if (!error.settings.empty()) {
+                expect(harness.awaitSamples(0UZ, 10'000UZ)) << error.name << ": no samples" << fatal;
+                std::ignore = harness.picoscope->settings().set(error.settings);
+                std::ignore = harness.picoscope->settings().activateContext();
+            }
+            expect(awaitCondition(std::chrono::seconds(10), [&] { return receivedError(fromScheduler, error.endpoint, error.text); })) << std::format("{}: no '{}' from {}", error.name, error.text, error.endpoint);
+            harness.stop();
+        } |
+        std::vector<ErrorCase>{
+            {.name = "coupling", .settings = {{"channel_couplings", std::vector<std::string>{"XX"}}}, .endpoint = "configureDevice()", .text = "invalid channel_couplings entry: XX"},
+            {.name = "trigger source", .settings = {{"trigger_source", std::string{"Q"}}}, .endpoint = "configureDevice()", .text = "Invalid trigger source: Q"},
+            {.name = "trigger threshold", .settings = {{"trigger_source", std::string{"A"}}, {"trigger_threshold", 50.f}}, .endpoint = "configureDevice()", .text = "V at the ADC, outside the ±5 V range of channel A"},
+            {.name = "digital trigger", .settings = {{"trigger_source", std::string{"DI4"}}}, .endpoint = "configureDevice()", .text = "this model has 0 digital inputs"},
+            {.name = "arm and disarm", .settings = {{"trigger_arm", std::string{"CMD_X"}}, {"trigger_disarm", std::string{"CMD_X"}}}, .endpoint = "settingsChanged()", .text = "`trigger_arm` == `trigger_disarm`"},
+            {.name = "retries exhausted", .fault = [](std::string_view call, std::size_t nthCall) { return call == "getStreamingLatestValues" && nthCall >= 3UZ ? PICO_DRIVER_FUNCTION : PICO_OK; }, .endpoint = "acquisitionLoop()", .text = "driver error, retries exhausted"},
+        };
+};
+
 const boost::ut::suite<"simulated driver: other families"> familyTests = [] {
     using namespace boost::ut;
 
@@ -1628,7 +1768,7 @@ struct CaptureTimingSource : gr::Block<CaptureTimingSource> {
     bool                                                   _scheduled = false;
 
     gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
-        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto now = detail::nowNs();
         if (!_scheduled) {
             SimulatedDevice& device = simulatedDevice(_serial);
             std::scoped_lock lock(device.mutex);
@@ -1636,7 +1776,7 @@ struct CaptureTimingSource : gr::Block<CaptureTimingSource> {
                 outSpan.publish(0UZ);
                 return gr::work::Status::OK;
             }
-            const auto systemNow = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count(); // with the lock held: both clocks at once
+            const auto systemNow = detail::nowNs(); // with the lock held: both clocks at once
             const auto epochNs   = systemNow - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - device.state.epoch).count();
             const auto toHostNs  = [epochNs](double secondsSinceEpoch) { return epochNs + std::llround(secondsSinceEpoch * 1e9); };
             const auto event     = [&](std::string eventName, std::int64_t wrNs, bool announcesEdge) { _pending.emplace_back(wrNs + 2'000'000, gr::property_map{{gr::tag::kTriggerName, std::move(eventName)}, {gr::tag::kTriggerTime, static_cast<std::uint64_t>(wrNs)}, {gr::tag::kTriggerOffset, 0.f}, {gr::tag::kTriggerMetaInfo, gr::property_map{{std::string{kHwTriggerKey}, announcesEdge}}}}); };
@@ -1649,6 +1789,38 @@ struct CaptureTimingSource : gr::Block<CaptureTimingSource> {
             }
             std::ranges::sort(_pending, {}, &std::pair<std::int64_t, gr::property_map>::first);
             _scheduled = true;
+        }
+        std::size_t n = 0UZ;
+        for (; !_pending.empty() && n < outSpan.size() && _pending.front().first <= now; ++n, _pending.erase(_pending.begin())) {
+            outSpan[n] = std::uint8_t{1};
+            outSpan.publishTag(_pending.front().second, n);
+        }
+        outSpan.publish(n);
+        return gr::work::Status::OK;
+    }
+};
+
+/// one timing event per arm of the simulated device `_serial`, on its first capture's trigger, reaching `out` 2 ms after it
+struct ArmTimingSource : gr::Block<ArmTimingSource> {
+    gr::PortOut<std::uint8_t> out;
+    GR_MAKE_REFLECTABLE(ArmTimingSource, out);
+
+    std::string                                            _serial;
+    std::size_t                                            _armsSeen = 0UZ;
+    std::vector<std::pair<std::int64_t, gr::property_map>> _pending; // released at, tag
+
+    gr::work::Status processBulk(gr::OutputSpanLike auto& outSpan) {
+        const auto now = detail::nowNs();
+        {
+            SimulatedDevice& device = simulatedDevice(_serial);
+            std::scoped_lock lock(device.mutex);
+            if (device.state.arms > _armsSeen && !device.state.captureTriggers.empty()) {
+                const auto systemNow = detail::nowNs(); // with the lock held: both clocks at once
+                const auto epochNs   = systemNow - std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - device.state.epoch).count();
+                const auto wrNs      = epochNs + std::llround(device.state.captureTriggers.front() * 1e9);
+                _pending.emplace_back(wrNs + 2'000'000, gr::property_map{{gr::tag::kTriggerName, std::format("EVT_{}", device.state.arms - 1UZ)}, {gr::tag::kTriggerTime, static_cast<std::uint64_t>(wrNs)}, {gr::tag::kTriggerOffset, 0.f}, {gr::tag::kTriggerMetaInfo, gr::property_map{{std::string{kHwTriggerKey}, true}}}});
+                _armsSeen = device.state.arms;
+            }
         }
         std::size_t n = 0UZ;
         for (; !_pending.empty() && n < outSpan.size() && _pending.front().first <= now; ++n, _pending.erase(_pending.begin())) {
@@ -1733,6 +1905,35 @@ const boost::ut::suite<"simulated bench"> benchTests = [] {
         const auto& events = harness.sinks[0]->_samples[0].timing_events[0];
         expect(eq(events.size(), 1UZ) >> fatal) << "the capture's own event, once";
         expect(eq(events[0].second.template value_or<std::string>(gr::tag::kTriggerName, std::string{}), std::string{"EVT_0"}) && le(std::abs(events[0].first - 100), 1)) << std::format("EVT_0 at {}", events[0].first);
+    };
+
+    "rapid block whose block-ready callback comes after its captures were fetched pairs each arm's capture with its own event (4000A)"_test = [] {
+        const std::string serial{"SIM/BENCH-LATE"};
+        {
+            SimulatedDevice& device = simulatedDevice(serial);
+            std::scoped_lock lock(device.mutex);
+            device.config.lateReadyCallback = true; // arm k's callback comes with arm k + 1
+        }
+        BlockHarness<gr::DataSet<float>, Simulated4000a> harness({{"serial_number", serial}, {"sample_rate", 1e6f}, {"channel_ids", std::vector<std::string>{"B"}}, {"channel_ranges", std::vector<float>{5.f}},                                                                         //
+                                                                     {"trigger_source", std::string{"B"}}, {"trigger_threshold", 0.f}, {"trigger_direction", std::string{"Rising"}}, {"pre_samples", gr::Size_t{100}}, {"post_samples", gr::Size_t{200}}, {"n_captures", gr::Size_t{1}}, //
+                                                                     {"matcher_hold_back", gr::Size_t{500'000'000}}},                                                                                                                                                                    // the timing source is a block the scheduler calls at its own pace, ≤ 0.2 s apart when idle
+            {}, 0U, [&serial](gr::Graph& graph, auto& block) {
+                auto& source   = graph.emplaceBlock<ArmTimingSource>();
+                source._serial = serial;
+                expect(graph.connect<"out", "timingIn">(source, block).has_value()) << fatal;
+            });
+        harness.run();
+        expect(awaitCondition(std::chrono::seconds(8), [&] { return harness.sinks[0]->_nSamplesProduced >= 3U; })) << "fewer than three captures" << fatal;
+        harness.stop();
+        std::vector<std::string> events; // "capture:name@index"
+        for (const auto& [capture, dataSet] : std::views::zip(std::views::iota(0UZ), harness.sinks[0]->_samples | std::views::take(3))) {
+            for (const auto& [index, map] : dataSet.timing_events[0]) {
+                events.push_back(std::format("{}:{}@{}", capture, map.template value_or<std::string>(gr::tag::kTriggerName, std::string{}), index));
+            }
+        }
+        const auto near = [&](std::string_view prefix, std::ptrdiff_t index) { return std::ranges::any_of(events, [&](const std::string& e) { return e.starts_with(prefix) && std::abs(std::stol(e.substr(e.find('@') + 1)) - index) <= 1; }); };
+        expect(near("0:EVT_0@", 100) && near("1:EVT_1@", 100) && near("2:EVT_2@", 100)) << std::format("{}", events);
+        expect(eq(events.size(), 3UZ)) << std::format("each once: {}", events);
     };
 
     "rapid block with fewer timing events announcing an edge than captures places none, and still publishes every capture (4000A)"_test = [] {

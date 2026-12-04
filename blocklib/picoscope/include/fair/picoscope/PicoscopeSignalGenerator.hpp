@@ -55,61 +55,53 @@ template<PicoscopeImplementationLike TPSImpl>
 struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
     using Description = gr::Doc<R""(drives a PicoScope's signal generator: a built-in waveform, or the newest waveform on `in` (one item, one period), continuously or `burst_periods` periods per matching timing tag)"">;
 
+    static constexpr float  kMaxVolts       = 2.f;  // the generators' output range of the 3000, 4000A, 5000 and 6000 series (data sheets): the driver refuses beyond a model's own
+    static constexpr double kMaxFrequencyHz = 20e6; // PicoSDK's `MAX_SIG_GEN_FREQ`, the widest family's
+
+    /// the generator's last act on its unit, holding its role: the output at 0 V, no setting of it pending
+    static void leaveAtZeroVolts(PicoscopeUnit<TPSImpl>& unit) {
+        unit.pendingGenerator.reset();
+        unit.generatorStatus.reset();
+        GeneratorSetting zero{};
+        if (unit.opened() && zero.applyTo(unit.driver) == PICO_BUSY && unit.acquiring) {
+            unit.pendingGenerator = std::move(zero); // the device takes no change while acquiring (4824A): the acquisition pauses for it
+        }
+    }
+
     gr::TensorPortIn<float, gr::Async, gr::Optional>  in;       // arbitrary waveform: the newest item, used with `signal_type` Arbitrary
     gr::PortIn<std::uint8_t, gr::Async, gr::Optional> timingIn; // a burst per tag matching `trigger_filter`
 
-    A<std::string, "serial number", gr::Doc<"empty: the PicoScope of this family another block holds, else the first found">>                                                                                                                                                                                                   serial_number;
-    A<SignalType, "signal type", gr::Visible, gr::Doc<"a built-in waveform, or Arbitrary: the newest waveform on `in`">>                                                                                                                                                                                                        signal_type = SignalType::Sine;
-    gr::Frequency                                                                                                                                                                                                                                                                                                               frequency   = 1000.0; // periods per second; Arbitrary: the waveform's repetitions per second
-    A<float, "amplitude", gr::Visible, gr::Unit<"V">, gr::Doc<"peak; Arbitrary: scales the waveform">>                                                                                                                                                                                                                          amplitude   = 1.f;
-    A<float, "offset", gr::Visible, gr::Unit<"V">>                                                                                                                                                                                                                                                                              offset      = 0.f;
-    A<std::string, "trigger filter", gr::Doc<"`<trigger_name>[/<ctx>]`, as `gr::trigger::BasicTriggerNameCtxMatcher` reads it (`*`, `!`, lists): a burst per matching tag on `timingIn`, the output holding the waveform's first value before the first burst and its last value after one (4824A); empty: continuous output">> trigger_filter;
-    A<gr::Size_t, "burst periods", gr::Doc<"waveform periods per burst">, gr::Limits<1U, std::numeric_limits<gr::Size_t>::max()>>                                                                                                                                                                                               burst_periods = 1U;
+    gr::Annotated<std::string, "serial number", gr::Doc<"empty: the PicoScope of this family another block holds, else the first found">>                                                                                                                                                                                                   serial_number;
+    gr::Annotated<SignalType, "signal type", gr::Visible, gr::Doc<"a built-in waveform, or Arbitrary: the newest waveform on `in`">>                                                                                                                                                                                                        signal_type = SignalType::Sine;
+    gr::Annotated<double, "frequency", gr::Visible, gr::Unit<"Hz">, gr::Doc<"periods per second; Arbitrary: the waveform's repetitions per second">, gr::Limits<0.0, kMaxFrequencyHz>>                                                                                                                                                      frequency   = 1000.0;
+    gr::Annotated<float, "amplitude", gr::Visible, gr::Unit<"V">, gr::Doc<"peak; Arbitrary: scales the waveform">, gr::Limits<-kMaxVolts, kMaxVolts>>                                                                                                                                                                                       amplitude   = 1.f;
+    gr::Annotated<float, "offset", gr::Visible, gr::Unit<"V">, gr::Limits<-kMaxVolts, kMaxVolts>>                                                                                                                                                                                                                                           offset      = 0.f;
+    gr::Annotated<std::string, "trigger filter", gr::Doc<"`<trigger_name>[/<ctx>]`, as `gr::trigger::BasicTriggerNameCtxMatcher` reads it (`*`, `!`, lists): a burst per matching tag on `timingIn`, the output holding the waveform's first value before the first burst and its last value after one (4824A); empty: continuous output">> trigger_filter;
+    gr::Annotated<gr::Size_t, "burst periods", gr::Doc<"waveform periods per burst">, gr::Limits<1U, std::numeric_limits<gr::Size_t>::max()>>                                                                                                                                                                                               burst_periods = 1U;
 
     GR_MAKE_REFLECTABLE(PicoscopeSignalGenerator, in, timingIn, serial_number, signal_type, frequency, amplitude, offset, trigger_filter, burst_periods);
 
-    std::shared_ptr<PicoscopeUnit<TPSImpl>> _unit;
-    bool                                    _claimed = false;
-    std::atomic<bool>                       _changed{true}; // reconfigure the generator on the I/O thread
-    std::vector<float>                      _waveform;      // the newest `in` item (I/O thread)
-    detail::TriggerNameAndCtx               _triggerFilter;
-    std::size_t                             _pendingBursts = 0UZ; // matching tags not fired yet: they wait while the generator's setting is pending
-    gr::thread_pool::PooledIoTask           _ioTask;              // the generator loop; declared after `_unit`, so destruction joins it before the unit goes
+    detail::UnitHold<TPSImpl>                           _hold;
+    std::atomic<bool>                                   _changed{true};       // reconfigure the generator on the I/O thread
+    std::vector<float>                                  _waveform;            // the newest `in` item (I/O thread)
+    gr::trigger::BasicTriggerNameCtxMatcher::MatchState _matchState;          // `trigger_filter`, compiled
+    std::size_t                                         _pendingBursts = 0UZ; // matching tags not fired yet: they wait while the generator's setting is pending
+    gr::thread_pool::PooledIoTask                       _ioTask;              // the generator loop; declared after `_hold`, so destruction joins it before the unit goes
 
-    ~PicoscopeSignalGenerator() { stop(); }
     using gr::Block<PicoscopeSignalGenerator<TPSImpl>>::Block;
 
     void start() {
-        _unit = detail::UnitRegistry<TPSImpl>::findOrOpen(serial_number.value);
-        std::unique_lock lock(_unit->mutex);
-        if constexpr (requires { _unit->driver.unusedSerial(); }) { // a simulated unit: a further generator gets a simulated unit of its own
-            if (const std::optional<std::string> ownSerial = _unit->generating ? _unit->driver.unusedSerial() : std::nullopt) {
-                lock.unlock();
-                _unit = detail::UnitRegistry<TPSImpl>::findOrOpen(*ownSerial);
-                lock  = std::unique_lock(_unit->mutex);
-            }
-        }
-        _claimed          = !_unit->generating;
-        _unit->generating = true;
-        _changed          = true;
-        lock.unlock();
+        claimUnit();
+        _changed = true;
         _ioTask.start([this] { generatorLoop(); });
     }
 
+    /// takes the unit of `serial_number` and, unless another generator holds it, its generator role
+    void claimUnit() { _hold = detail::UnitHold<TPSImpl>(serial_number.value, &PicoscopeUnit<TPSImpl>::generating, &leaveAtZeroVolts); }
+
     void stop() {
         std::ignore = _ioTask.stopAndJoin();
-        if (const std::shared_ptr<PicoscopeUnit<TPSImpl>> unit = std::exchange(_unit, nullptr)) { // unlocked before this, possibly the last holder, closes the unit
-            std::lock_guard lock(unit->mutex);
-            if (_claimed) {
-                unit->pendingGenerator = nullptr; // a setting not applied yet does not outlive the generator
-                unit->generatorStatus.reset();
-                if (unit->opened()) { // the generator keeps running through acquisition stops: leave the output at 0 V (a DC level is taken while acquiring)
-                    std::ignore = unit->driver.setSigGenBuiltIn(0, 0U, SignalType::DcVoltage, 0.0, 0U, SigGenTrigger::None);
-                }
-                unit->generating = false;
-            }
-            _claimed = false;
-        }
+        _hold.release();
         _pendingBursts = 0UZ;
     }
 
@@ -121,8 +113,13 @@ struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
     }
 
     void settingsChanged(const gr::property_map& /*oldSettings*/, const gr::property_map& /*newSettings*/) {
-        _triggerFilter = detail::createTriggerNameAndCtx(trigger_filter.value);
-        _changed       = true;
+        if (auto compiled = gr::trigger::BasicTriggerNameCtxMatcher::compile(trigger_filter.value, gr::trigger::BasicTriggerNameCtxMatcher::MatchMode::pulse)) {
+            _matchState = *compiled;
+        } else {
+            _matchState = {}; // matches nothing
+            this->emitErrorMessage("settingsChanged()", compiled.error());
+        }
+        _changed = true;
     }
 
     /// owns the generator side of the unit while running: reads `in` and `timingIn`, configures the generator when anything changed, fires a burst per matching tag
@@ -171,20 +168,17 @@ struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
         if (!timingIn.isConnected()) {
             return 0UZ;
         }
-        auto        samples = timingIn.template get<gr::SpanReleasePolicy::ProcessAll>(timingIn.streamReader().available());
-        std::size_t matches = 0UZ;
-        for (const gr::Tag& tag : samples.rawTags()) {
-            matches += !trigger_filter.value.empty() && detail::tagContainsTrigger(gr::property_map(tag.map), _triggerFilter) ? 1UZ : 0UZ;
-        }
-        return matches;
+        auto samples = timingIn.template get<gr::SpanReleasePolicy::ProcessAll>(timingIn.streamReader().available());
+        return static_cast<std::size_t>(std::ranges::count_if(samples.rawTags(), [this](const gr::Tag& tag) { return gr::trigger::BasicTriggerNameCtxMatcher::match(_matchState, tag.map) == gr::trigger::MatchResult::Matching; }));
     }
 
     /// `true`: the generator's setting is in effect and the matching tags fired their bursts; `false`: the unit is not open yet, or
     /// the setting waits for the acquisition to pause
     [[nodiscard]] std::expected<bool, Error> drive() {
-        std::lock_guard lock(_unit->mutex);
-        if (!_claimed) {
-            return std::unexpected(Error(std::format("PicoScope '{}' is already generating for another block", _unit->serial.empty() ? _unit->info.serial : _unit->serial)));
+        PicoscopeUnit<TPSImpl>& unit = *_hold.unit;
+        std::lock_guard         lock(unit.mutex);
+        if (!_hold.claimed) {
+            return std::unexpected(unit.heldByAnother("generating"));
         }
         if (const auto opened = unit.pollOpen(); !opened.has_value()) {
             return std::unexpected(opened.error());
@@ -222,13 +216,12 @@ struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
 
     /// requires the unit's lock
     [[nodiscard]] std::expected<void, Error> configure() {
-        const SigGenTrigger                  trigger = trigger_filter.value.empty() ? SigGenTrigger::None : SigGenTrigger::Software;
-        const std::uint32_t                  shots   = trigger == SigGenTrigger::Software ? static_cast<std::uint32_t>(burst_periods.value) : 0U;
-        std::function<PICO_STATUS(TPSImpl&)> setting;
+        const SigGenTrigger trigger = trigger_filter.value.empty() ? SigGenTrigger::None : SigGenTrigger::Software;
+        const std::uint32_t shots   = trigger == SigGenTrigger::Software ? static_cast<std::uint32_t>(burst_periods.value) : 0U;
+        GeneratorSetting    setting{.type = signal_type.value, .frequency = frequency.value, .shots = shots, .trigger = trigger};
         if (signal_type.value != SignalType::Arbitrary) {
-            const auto offsetMicroVolts = static_cast<std::int32_t>(std::lround(static_cast<double>(offset.value) * 1e6));
-            const auto pkToPkMicroVolts = static_cast<std::uint32_t>(std::lround(2.0 * std::abs(static_cast<double>(amplitude.value)) * 1e6));
-            setting                     = [=, type = signal_type.value, hz = frequency.value](TPSImpl& driver) { return driver.setSigGenBuiltIn(offsetMicroVolts, pkToPkMicroVolts, type, hz, shots, trigger); };
+            setting.offsetMicroVolts = static_cast<std::int32_t>(std::lround(static_cast<double>(offset.value) * 1e6));
+            setting.pkToPkMicroVolts = static_cast<std::uint32_t>(std::lround(2.0 * std::abs(static_cast<double>(amplitude.value)) * 1e6));
         } else {
             if (_waveform.empty()) {
                 return {}; // no waveform on `in` yet
@@ -237,7 +230,7 @@ struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
             std::int16_t  maxValue  = 0;
             std::uint32_t minLength = 0U;
             std::uint32_t maxLength = 0U;
-            if (const PICO_STATUS status = _unit->driver.sigGenArbitraryMinMaxValues(&minValue, &maxValue, &minLength, &maxLength); status != PICO_OK) {
+            if (const PICO_STATUS status = _hold.unit->driver.sigGenArbitraryMinMaxValues(&minValue, &maxValue, &minLength, &maxLength); status != PICO_OK) {
                 return std::unexpected(Error(status));
             }
             if (_waveform.size() < minLength || _waveform.size() > maxLength) {
@@ -245,15 +238,18 @@ struct PicoscopeSignalGenerator : gr::Block<PicoscopeSignalGenerator<TPSImpl>> {
             }
             ArbitraryWaveform waveform   = toArbitraryWaveform(_waveform, amplitude.value, offset.value, minValue, maxValue);
             std::uint32_t     deltaPhase = 0U;
-            if (const PICO_STATUS status = _unit->driver.sigGenFrequencyToPhase(frequency.value, static_cast<std::uint32_t>(waveform.samples.size()), &deltaPhase); status != PICO_OK) {
+            if (const PICO_STATUS status = _hold.unit->driver.sigGenFrequencyToPhase(frequency.value, static_cast<std::uint32_t>(waveform.samples.size()), &deltaPhase); status != PICO_OK) {
                 return std::unexpected(Error(status));
             }
-            setting = [=, waveform = std::move(waveform)](TPSImpl& driver) mutable { return driver.setSigGenArbitrary(waveform.offsetMicroVolts, waveform.pkToPkMicroVolts, deltaPhase, waveform.samples, shots, trigger); };
+            setting.offsetMicroVolts = waveform.offsetMicroVolts;
+            setting.pkToPkMicroVolts = waveform.pkToPkMicroVolts;
+            setting.samples          = std::move(waveform.samples);
+            setting.deltaPhase       = deltaPhase;
         }
-        _unit->pendingGenerator = nullptr; // superseded
-        _unit->generatorStatus.reset();
-        if (const PICO_STATUS status = setting(_unit->driver); status == PICO_BUSY && _unit->acquiring) {
-            _unit->pendingGenerator = std::move(setting); // the acquisition pauses for it at its next poll
+        _hold.unit->pendingGenerator.reset(); // superseded
+        _hold.unit->generatorStatus.reset();
+        if (const PICO_STATUS status = setting.applyTo(_hold.unit->driver); status == PICO_BUSY && _hold.unit->acquiring) {
+            _hold.unit->pendingGenerator = std::move(setting); // the acquisition pauses for it at its next poll
         } else if (status != PICO_OK) {
             return std::unexpected(Error(status));
         }

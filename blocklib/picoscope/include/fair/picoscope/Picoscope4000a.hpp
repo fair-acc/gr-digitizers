@@ -12,20 +12,15 @@ struct Picoscope4000a {
     static constexpr std::size_t kNDigitalChannels = 0UZ;
     static constexpr std::size_t kNAnalogChannels  = PS4000A_MAX_CHANNELS;
 
-    using ChannelType              = PS4000A_CHANNEL;
-    using ConditionType            = PS4000A_CONDITION;
-    using CouplingType             = PS4000A_COUPLING;
-    using RangeType                = PICO_CONNECT_PROBE_RANGE;
-    using ThresholdDirectionType   = PS4000A_THRESHOLD_DIRECTION;
-    using TriggerStateType         = PS4000A_TRIGGER_STATE;
-    using TriggerChannelProperties = PS4000A_TRIGGER_CHANNEL_PROPERTIES;
-    using ConditionsInfoType       = PS4000A_CONDITIONS_INFO;
-    using TimeUnitsType            = PS4000A_TIME_UNITS;
-    using StreamingReadyType       = ps4000aStreamingReady;
-    using BlockReadyType           = ps4000aBlockReady;
-    using RatioModeType            = PS4000A_RATIO_MODE;
-    using DeviceResolutionType     = PS4000A_DEVICE_RESOLUTION;
-    using NSamplesType             = int32_t;
+    using ChannelType            = PS4000A_CHANNEL;
+    using CouplingType           = PS4000A_COUPLING;
+    using RangeType              = PICO_CONNECT_PROBE_RANGE;
+    using ThresholdDirectionType = PS4000A_THRESHOLD_DIRECTION;
+    using TimeUnitsType          = PS4000A_TIME_UNITS;
+    using StreamingReadyType     = ps4000aStreamingReady;
+    using BlockReadyType         = ps4000aBlockReady;
+    using RatioModeType          = PS4000A_RATIO_MODE;
+    using NSamplesType           = int32_t;
 
     int16_t _handle;
 
@@ -76,6 +71,7 @@ struct Picoscope4000a {
 
     // picoscope-4000-series-a-api-programmers-guide.pdf, p. 24: tS = (n + 1) / 80 MHz; the maximum rate depends on the enabled channels
     static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClockHz = 80e6, .firstTimebase = 0U, .firstLinearTimebase = 0U, .linearClockHz = 80e6, .linearOffset = -1};
+    static constexpr float                  kMaxSampleRate = detail::fastestSampleRate(kTimebaseLayout); // the block's `sample_rate` limit
 
     [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 
@@ -128,8 +124,6 @@ struct Picoscope4000a {
 
     PICO_STATUS openUnitProgress(std::int16_t* progressPercent, std::int16_t* complete) { return ps4000aOpenUnitProgress(&_handle, progressPercent, complete); }
 
-    [[nodiscard]] bool isOpened() const { return _handle > 0; }
-
     [[nodiscard]] PICO_STATUS closeUnit() const { return ps4000aCloseUnit(_handle); }
 
     [[nodiscard]] PICO_STATUS changePowerSource(PICO_STATUS powerState) const { return ps4000aChangePowerSource(_handle, powerState); }
@@ -146,28 +140,7 @@ struct Picoscope4000a {
 
     [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, RangeType range, float analogOffset) const { return ps4000aSetChannel(_handle, channel, enabled, type, range, analogOffset); }
 
-    static int maxChannel() { return PS4000A_MAX_CHANNELS; }
-
-    static int extTriggerMaxValue() { return PS4000A_EXT_MAX_VALUE; }
-
-    static int extTriggerMinValue() { return PS4000A_EXT_MIN_VALUE; }
-
-    static float extTriggerMaxValueVoltage() { return 5.f; }
-
-    static float extTriggerMinValueVoltage() { return -5.f; }
-
-    static CouplingType analogCoupling() { return PS4000A_AC; }
-
-    static TriggerStateType conditionDontCare() { return PS4000A_CONDITION_DONT_CARE; }
-    static TriggerStateType conditionTrue() { return PS4000A_CONDITION_TRUE; }
-    static TriggerStateType conditionFalse() { return PS4000A_CONDITION_FALSE; }
-
-    static ConditionsInfoType conditionsInfoClear() { return PS4000A_CLEAR; }
-    static ConditionsInfoType conditionsInfoAdd() { return PS4000A_ADD; }
-
     [[nodiscard]] PICO_STATUS setSimpleTrigger(int16_t enable, ChannelType source, int16_t threshold, ThresholdDirectionType direction, uint32_t delay, int16_t autoTriggerMs) const { return ps4000aSetSimpleTrigger(_handle, enable, source, threshold, direction, delay, autoTriggerMs); }
-
-    PICO_STATUS setTriggerChannelConditions(ConditionType* conditions, int16_t nConditions, ConditionsInfoType info) const { return ps4000aSetTriggerChannelConditions(_handle, conditions, nConditions, info); }
 
     [[nodiscard]] PICO_STATUS driverStop() const { return ps4000aStop(_handle); }
 
@@ -205,8 +178,6 @@ struct Picoscope4000a {
 
     PICO_STATUS getStreamingLatestValues(StreamingReadyType ready, void* param) const { return ps4000aGetStreamingLatestValues(_handle, ready, param); }
 
-    PICO_STATUS getValues(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t segmentIndex, int16_t* overflow) const { return ps4000aGetValues(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, segmentIndex, overflow); }
-
     PICO_STATUS getValuesBulk(uint32_t* noOfSamples, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, int16_t* overflow) const { return ps4000aGetValuesBulk(_handle, noOfSamples, fromSegmentIndex, toSegmentIndex, downSampleRatio, downSampleRatioMode, overflow); }
 
     PICO_STATUS getValuesOverlappedBulk(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, int16_t* overflow) const { return ps4000aGetValuesOverlappedBulk(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, fromSegmentIndex, toSegmentIndex, overflow); }
@@ -216,47 +187,6 @@ struct Picoscope4000a {
     PICO_STATUS getValuesTriggerTimeOffsetBulk64(int64_t* times, TimeUnitsType* timeUnits, uint32_t fromSegmentIndex, uint32_t toSegmentIndex) const { return ps4000aGetValuesTriggerTimeOffsetBulk64(_handle, times, timeUnits, fromSegmentIndex, toSegmentIndex); }
 
     PICO_STATUS getUnitInfo(int8_t* string, int16_t stringLength, int16_t* requiredSize, PICO_INFO info) const { return ps4000aGetUnitInfo(_handle, string, stringLength, requiredSize, info); }
-
-    PICO_STATUS getDeviceResolution(DeviceResolutionType* deviceResolution) const { return ps4000aGetDeviceResolution(_handle, deviceResolution); }
-
-#ifdef ps4000aCheckForUpdate
-    std::vector<std::pair<std::string, PICO_FIRMWARE_INFO>> checkFirmwareUpdates(uint16_t& updatesRequired) const {
-        std::vector<PICO_FIRMWARE_INFO> firmwareInfo{};
-        int16_t                         nFirmwareInfo = 32;
-        firmwareInfo.resize(static_cast<std::size_t>(nFirmwareInfo));
-        if (ps4000aCheckForUpdate(_handle, firmwareInfo.data(), &nFirmwareInfo, &updatesRequired) != PICO_OK) {
-            return {};
-        }
-        if (ps4000aCheckForUpdate(_handle, nullptr, &nFirmwareInfo, &updatesRequired) != PICO_OK) {
-            return {};
-        } // it seems like the number of firmware infos populated is only set if we provide a nullptr, so calling again
-        firmwareInfo.resize(static_cast<std::size_t>(nFirmwareInfo));
-        auto firmwareType = [](auto& info) -> std::string {
-            switch (info.firmwareType) {
-            case PICO_DRIVER_VERSION: return "driver";
-            case PICO_USB_VERSION: return "usb";
-            case PICO_HARDWARE_VERSION: return "hardware";
-            case PICO_VARIANT_INFO: return "variant";
-            case PICO_BATCH_AND_SERIAL: return "batch/serial";
-            case PICO_CAL_DATE: return "cal";
-            case PICO_KERNEL_VERSION: return "kernel";
-            case PICO_DIGITAL_HARDWARE_VERSION: return "hardware";
-            case PICO_ANALOGUE_HARDWARE_VERSION: return "analogue hardware";
-            case PICO_FIRMWARE_VERSION_1: return "firmware 1";
-            case PICO_FIRMWARE_VERSION_2: return "firmware 2";
-            case PICO_MAC_ADDRESS: return "mac address";
-            case PICO_SHADOW_CAL: return "shadow";
-            case PICO_IPP_VERSION: return "ipp";
-            case PICO_DRIVER_PATH: return "driver path";
-            case PICO_FIRMWARE_VERSION_3: return "firmware 3";
-            case PICO_FRONT_PANEL_FIRMWARE_VERSION: return "front panel firmware";
-            case PICO_BOOTLOADER_VERSION: return "bootloader";
-            default: return "unknown";
-            }
-        };
-        return firmwareInfo | std::views::transform([&](auto& info) { return std::pair{firmwareType(info), info}; }) | std::ranges::to<std::vector>();
-    }
-#endif
 
     static PICO_STATUS enumerateUnits(int16_t* count, int8_t* serials, int16_t* serialsSize) { return ps4000aEnumerateUnits(count, serials, serialsSize); };
 };

@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <format>
 #include <functional>
-#include <limits>
+#include <numeric>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -19,16 +19,16 @@ namespace fair::picoscope::test {
 using fair::picoscope::timingmatcher::heldBackEnd;
 using fair::picoscope::timingmatcher::HostTimeBase;
 using fair::picoscope::timingmatcher::MatcherResult;
+using fair::picoscope::timingmatcher::StreamStartEstimate;
 using fair::picoscope::timingmatcher::TimingMatcher;
 using namespace std::chrono_literals;
 using namespace std::string_literals;
 
 // the wire names the timing receivers and the downstream consumers use: pinned here, the constants elsewhere
-static_assert(kHwTriggerKey == "HW-TRIGGER" && kNLateEventsKey == "n_late_events" && kLocalClockDriftKey == "local_timing_clock_drift" && kUnknownEventName == "UNKNOWN_EVENT" && kUnconfirmedPairingFlag == "unconfirmed_pairing");
+static_assert(kHwTriggerKey == "HW-TRIGGER" && kNLateEventsKey == "n_late_events" && kLocalClockDriftKey == "local_timing_clock_drift" && kUnknownEventName == "UNKNOWN_EVENT" && kNSkippedEdgesKey == "n_skipped_edges" && kUnconfirmedPairingFlag == "unconfirmed_pairing");
 
 constexpr std::int64_t  kMs      = 1'000'000;
 constexpr std::uint64_t kWrStart = 1'700'000'000'000'000'000ULL; // WR (= host) time of output sample 0, ns
-constexpr std::size_t   kAll     = std::numeric_limits<std::size_t>::max();
 
 [[nodiscard]] gr::property_map timingTag(std::string name, std::uint64_t wrTime, bool announcesEdge) { return gr::property_map{{gr::tag::kTriggerName, std::move(name)}, {gr::tag::kTriggerTime, wrTime}, {gr::tag::kTriggerOffset, 0.f}, {gr::tag::kTriggerMetaInfo, gr::property_map{{std::string{kHwTriggerKey}, announcesEdge}}}}; }
 
@@ -53,7 +53,7 @@ const boost::ut::suite<"TimingMatcher"> matcherTests = [] {
         TimingMatcher            matcher{.timeout = 10ms};
         std::vector              tags{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("E1", kWrStart + 40 * kMs, true), timingTag("E2", kWrStart + 60 * kMs, true), timingTag("E3", kWrStart + 80 * kMs, true), timingTag("E4", kWrStart + 100 * kMs, true)};
         std::vector<std::size_t> edges{20'000, 40'000, 60'000, 80'000, 100'000};
-        const auto               result = matcher.match(tags, edges, 0UZ, 150'000UZ, kAll, host);
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 150'000UZ}, host);
         expect(eq(namesAndIndices(result), "E0@20000 E1@40000 E2@60000 E3@80000 E4@100000 "s));
         expect(result.tags.size() == 5UZ && unconfirmed(result.tags[0].map) && unconfirmed(result.tags[2].map) && !unconfirmed(result.tags[3].map) && !unconfirmed(result.tags[4].map)) << "the first three by host time, the rest by the fit";
         expect(result.tags.size() == 5UZ && metaOf(result.tags[4].map).contains(kLocalClockDriftKey)) << "the fit's drift on a confirmed event";
@@ -64,7 +64,7 @@ const boost::ut::suite<"TimingMatcher"> matcherTests = [] {
         const auto               index = [](std::int64_t ns) { return static_cast<std::size_t>(std::llround(static_cast<double>(ns) * 1e-3 * (1.0 - 10e-6))); };
         std::vector              tags{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("E1", kWrStart + 520 * kMs, true), timingTag("E2", kWrStart + 1020 * kMs, true), timingTag("LATER", kWrStart + 3020 * kMs, true)};
         std::vector<std::size_t> edges{index(20 * kMs), index(520 * kMs), index(1020 * kMs), index(3020 * kMs)};
-        const auto               result = matcher.match(tags, edges, 0UZ, 4'000'000UZ, kAll, host);
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 4'000'000UZ}, host);
         expect(eq(namesAndIndices(result), std::format("E0@{} E1@{} E2@{} LATER@{} ", edges[0], edges[1], edges[2], edges[3]))) << std::format("{}", result.messages);
         expect(result.tags.size() == 4UZ && approx(metaOf(result.tags[3].map).value_or<double>(kLocalClockDriftKey, 0.0), -10e-6, 1e-6)) << "drift −10 ppm";
     };
@@ -73,7 +73,7 @@ const boost::ut::suite<"TimingMatcher"> matcherTests = [] {
         TimingMatcher            matcher{.timeout = 10ms};
         std::vector              tags{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("E1", kWrStart + 40 * kMs, true), timingTag("E2", kWrStart + 60 * kMs, true), timingTag("SOFT", kWrStart + 70 * kMs + 400, false)};
         std::vector<std::size_t> edges{20'000, 40'000, 60'000};
-        const auto               result = matcher.match(tags, edges, 0UZ, 100'000UZ, kAll, host);
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 100'000UZ}, host);
         expect(eq(namesAndIndices(result), "E0@20000 E1@40000 E2@60000 SOFT@70000 "s));
         expect(result.tags.size() == 4UZ && approx(result.tags[3].map.value_or<float>(gr::tag::kTriggerOffset, 0.f), -0.4e-6f, 1e-9f)) << "sample 70000 is 0.4 µs before the event";
     };
@@ -81,32 +81,32 @@ const boost::ut::suite<"TimingMatcher"> matcherTests = [] {
     "an edge no event claims becomes UNKNOWN_EVENT once its sample is published, not before"_test = [&] {
         TimingMatcher            matcher{.timeout = 10ms};
         std::vector<std::size_t> edges{30'000};
-        const auto               held = matcher.match({}, edges, 0UZ, 29'000UZ, 50'000UZ, host);
+        const auto               held = matcher.match({}, edges, {.publishEnd = 29'000UZ, .acquiredEnd = 50'000UZ}, host);
         expect(held.tags.empty()) << "its sample is held";
-        const auto published = matcher.match({}, {}, 29'000UZ, 31'000UZ, 52'000UZ, host);
+        const auto published = matcher.match({}, {}, {.firstUnpublished = 29'000UZ, .publishEnd = 31'000UZ, .acquiredEnd = 52'000UZ}, host);
         expect(eq(namesAndIndices(published), "UNKNOWN_EVENT@30000 "s));
     };
 
     "an event whose sample is published already is late: dropped, logged, and counted in n_late_events of the next"_test = [&] {
         TimingMatcher matcher{.timeout = 10ms};
-        const auto    late = matcher.match(std::vector{timingTag("SOFT", kWrStart + 10 * kMs, false)}, {}, 50'000UZ, 60'000UZ, 100'000UZ, host);
+        const auto    late = matcher.match(std::vector{timingTag("SOFT", kWrStart + 10 * kMs, false)}, {}, {.firstUnpublished = 50'000UZ, .publishEnd = 60'000UZ, .acquiredEnd = 100'000UZ}, host);
         expect(late.tags.empty() && eq(late.messages.size(), 1UZ)) << std::format("{}", late.messages);
-        const auto next = matcher.match(std::vector{timingTag("NEXT", kWrStart + 70 * kMs, false)}, {}, 60'000UZ, 80'000UZ, 100'000UZ, host);
+        const auto next = matcher.match(std::vector{timingTag("NEXT", kWrStart + 70 * kMs, false)}, {}, {.firstUnpublished = 60'000UZ, .publishEnd = 80'000UZ, .acquiredEnd = 100'000UZ}, host);
         expect(next.tags.size() == 1UZ && eq(metaOf(next.tags[0].map).value_or<std::uint64_t>(kNLateEventsKey, 0U), 1UZ));
     };
 
     "an event waits while its host-time window is not acquired, then takes its edge"_test = [&] {
         TimingMatcher matcher{.timeout = 10ms};
-        const auto    early = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true)}, {}, 0UZ, 0UZ, 25'000UZ, host); // the tag before its data
+        const auto    early = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true)}, {}, {.publishEnd = 0UZ, .acquiredEnd = 25'000UZ}, host); // the tag before its data
         expect(early.tags.empty());
-        const auto later = matcher.match({}, std::vector<std::size_t>{20'001}, 0UZ, 40'000UZ, 40'000UZ, host);
+        const auto later = matcher.match({}, std::vector<std::size_t>{20'001}, {.publishEnd = 40'000UZ, .acquiredEnd = 40'000UZ}, host);
         expect(eq(namesAndIndices(later), "E0@20001 "s));
     };
 
     "two edges in an event's host-time window: reported, the event placed by host time and flagged"_test = [&] {
         TimingMatcher            matcher{.timeout = 10ms};
         std::vector<std::size_t> edges{15'000, 21'000};
-        const auto               result = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true)}, edges, 0UZ, 50'000UZ, kAll, host);
+        const auto               result = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true)}, edges, {.publishEnd = 50'000UZ}, host);
         expect(eq(namesAndIndices(result), "UNKNOWN_EVENT@15000 E0@20000 UNKNOWN_EVENT@21000 "s));
         expect(eq(result.messages.size(), 1UZ) && result.tags.size() == 3UZ && unconfirmed(result.tags[1].map)) << std::format("{}", result.messages);
     };
@@ -115,31 +115,74 @@ const boost::ut::suite<"TimingMatcher"> matcherTests = [] {
         TimingMatcher            matcher{.timeout = 10ms};
         std::vector              tags{timingTag("A", kWrStart + 20 * kMs, true), timingTag("B", kWrStart + 20 * kMs, true)};
         std::vector<std::size_t> edges{20'000};
-        const auto               result = matcher.match(tags, edges, 0UZ, 50'000UZ, kAll, host);
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 50'000UZ}, host);
         expect(eq(namesAndIndices(result), "A@20000 B@20000 "s)) << std::format("{}", result.messages);
     };
 
     "an event without edge before a matched one, its tag arriving after the matched one's, is published before it"_test = [&] {
         TimingMatcher matcher{.timeout = 10ms};
-        const auto    first = matcher.match(std::vector{timingTag("EDGE", kWrStart + 20 * kMs, true)}, std::vector<std::size_t>{20'000}, 0UZ, 0UZ, 40'000UZ, host);
+        const auto    first = matcher.match(std::vector{timingTag("EDGE", kWrStart + 20 * kMs, true)}, std::vector<std::size_t>{20'000}, {.publishEnd = 0UZ, .acquiredEnd = 40'000UZ}, host);
         expect(first.tags.empty()) << "held back";
-        const auto second = matcher.match(std::vector{timingTag("SOFT", kWrStart + 19'500'000, false)}, {}, 0UZ, 30'000UZ, 40'000UZ, host);
+        const auto second = matcher.match(std::vector{timingTag("SOFT", kWrStart + 19'500'000, false)}, {}, {.publishEnd = 30'000UZ, .acquiredEnd = 40'000UZ}, host);
         expect(eq(namesAndIndices(second), "SOFT@19500 EDGE@20000 "s)) << std::format("{}", second.messages);
     };
 
     "a late tag pairs an older event after a newer one: the fit's slope stays the device rate, an event without edge lands right"_test = [&] {
         TimingMatcher            matcher{.timeout = 10ms};
         std::vector<std::size_t> edges{20'000, 40'000};
-        const auto               first = matcher.match(std::vector{timingTag("E1", kWrStart + 40 * kMs, true)}, edges, 0UZ, 0UZ, 100'000UZ, host); // E0's tag is late
+        const auto               first = matcher.match(std::vector{timingTag("E1", kWrStart + 40 * kMs, true)}, edges, {.publishEnd = 0UZ, .acquiredEnd = 100'000UZ}, host); // E0's tag is late
         expect(first.tags.empty());
-        const auto second = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("SOFT", kWrStart + 30 * kMs, false)}, {}, 0UZ, 60'000UZ, 100'000UZ, host);
+        const auto second = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("SOFT", kWrStart + 30 * kMs, false)}, {}, {.publishEnd = 60'000UZ, .acquiredEnd = 100'000UZ}, host);
         expect(eq(namesAndIndices(second), "E0@20000 SOFT@30000 E1@40000 "s)) << std::format("{}", second.messages);
+    };
+
+    "the host time base follows the earliest poll estimate: a later delivery moves it by no more than 50 ppm of the time since"_test = [] {
+        StreamStartEstimate start;
+        start.update(1'010'000'000, 1'000'000, 1e6); // 1 s of samples, delivered 10 ms late
+        start.update(1'100'000'000, 1'099'000, 1e6); // 1 ms late: earlier
+        expect(eq(start.startNs.value_or(-1), 1'000'000));
+        start.update(1'200'000'000, 1'150'000, 1e6); // 50 ms late: 50 ppm of 100 ms
+        expect(eq(start.startNs.value_or(-1), 1'005'000));
+    };
+
+    "the host time base rises by at most 50 ppm per second: a slower device clock is followed, a stall is not"_test = [] {
+        StreamStartEstimate start;
+        start.update(1'000'000'000, 1'000'000, 1e6);
+        start.update(2'000'000'000, 1'999'990, 1e6); // −10 ppm: the estimate rises 10 µs within 1 s
+        expect(eq(start.startNs.value_or(-1), 10'000));
+        start.update(3'000'000'000, 2'989'990, 1e6); // a 10 ms stall would rise it 10 ms: held to 50 µs
+        expect(eq(start.startNs.value_or(-1), 60'000));
     };
 
     "a tag without trigger_time or HW-TRIGGER is reported and skipped"_test = [&] {
         TimingMatcher matcher{.timeout = 10ms};
-        const auto    result = matcher.match(std::vector{gr::property_map{{gr::tag::kTriggerName, std::string{"BROKEN"}}}}, {}, 0UZ, 10'000UZ, kAll, host);
+        const auto    result = matcher.match(std::vector{gr::property_map{{gr::tag::kTriggerName, std::string{"BROKEN"}}}}, {}, {.publishEnd = 10'000UZ}, host);
         expect(result.tags.empty() && eq(result.messages.size(), 1UZ));
+    };
+
+    "edges no event claims, on every sample (a noisy trigger): one UNKNOWN_EVENT per 100 µs, each counting the edges skipped since the previous"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector<std::size_t> edges(10'000UZ);
+        std::iota(edges.begin(), edges.end(), 1'000UZ); // samples 1000 … 10999: 10 ms at 1 MS/s
+        const auto        result  = matcher.match({}, edges, {.publishEnd = 20'000UZ}, host);
+        const std::string indices = namesAndIndices(result);
+        expect(eq(result.tags.size(), 100UZ)) << indices.substr(0UZ, 200UZ);
+        expect(result.tags.size() == 100UZ && result.tags[0].index == 1'000UZ && result.tags[1].index == 1'100UZ && result.tags[99].index == 10'900UZ) << indices.substr(0UZ, 200UZ);
+        expect(result.tags.size() == 100UZ && !metaOf(result.tags[0].map).contains(kNSkippedEdgesKey) && eq(metaOf(result.tags[1].map).value_or<std::uint64_t>(kNSkippedEdgesKey, 0U), 99U)) << "the first stands for itself, the next for 99 skipped";
+        const auto next = matcher.match({}, std::vector<std::size_t>{30'000UZ}, {.firstUnpublished = 20'000UZ, .publishEnd = 40'000UZ}, host);
+        expect(next.tags.size() == 1UZ && eq(metaOf(next.tags[0].map).value_or<std::uint64_t>(kNSkippedEdgesKey, 0U), 99U)) << "the 99 after the last tag go to the next one";
+    };
+
+    "more events waiting for their samples than TimingMatcher::kMaxPending: the oldest are dropped and reported with their number"_test = [&] {
+        TimingMatcher                 matcher{.timeout = 10ms};
+        std::vector<gr::property_map> tags;
+        for (std::size_t i = 0UZ; i < TimingMatcher::kMaxPending + 100UZ; ++i) {
+            tags.push_back(timingTag(std::format("E{}", i), kWrStart + 100 * kMs + i * 1000U, true)); // beyond the acquired samples: they wait
+        }
+        const auto result = matcher.match(tags, {}, {.publishEnd = 1'000UZ, .acquiredEnd = 1'000UZ}, host);
+        expect(eq(matcher._pending.size(), TimingMatcher::kMaxPending));
+        expect(eq(matcher._pending.front().map.value_or<std::string>(gr::tag::kTriggerName, std::string{}), "E100"s)) << "the oldest went";
+        expect(std::ranges::any_of(result.messages, [](const std::string& message) { return message.contains("100 timing events"); })) << std::format("{}", result.messages);
     };
 };
 
@@ -189,10 +232,10 @@ struct Outcome {
     std::ranges::transform(s.glitchesNs, std::back_inserter(edges), [&s](std::int64_t g) { return truthIndexAt(s, g); });
     std::ranges::sort(edges);
 
-    TimingMatcher matcher{.timeout = s.timeout, .sampleRate = static_cast<float>(s.fs)};
-    Outcome       out;
-    std::size_t   delivered = 0UZ, edgesHandedOver = 0UZ, acquired = 0UZ;
-    std::int64_t  startNs = std::numeric_limits<std::int64_t>::max();
+    TimingMatcher       matcher{.timeout = s.timeout};
+    StreamStartEstimate start;
+    Outcome             out;
+    std::size_t         delivered = 0UZ, edgesHandedOver = 0UZ, acquired = 0UZ;
     for (std::int64_t t = 1 * kMs; t <= s.durationNs; t += 1 * kMs) {
         std::vector<gr::property_map> tags;
         for (; delivered < byArrival.size() && byArrival[delivered]->wrTimeNs + byArrival[delivered]->latencyNs <= t; ++delivered) {
@@ -209,7 +252,7 @@ struct Outcome {
         }
         const HostTimeBase host{.startNs = start.startNs.value_or(static_cast<std::int64_t>(kWrStart) + t), .sampleRate = s.fs};
         const std::size_t  publishEnd = heldBackEnd(static_cast<std::int64_t>(kWrStart) + t, kHoldBack, host, out.published, acquired);
-        const auto         result     = matcher.match(tags, newEdges, out.published, publishEnd, acquired, host);
+        const auto         result     = matcher.match(tags, newEdges, {.firstUnpublished = out.published, .publishEnd = publishEnd, .acquiredEnd = acquired}, host);
         for (const auto& tag : result.tags) {
             out.tags.emplace_back(tag.index, tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}));
         }
@@ -331,10 +374,10 @@ const boost::ut::suite<"TimingMatcher: time base and hold-back arithmetic"> arit
     "a new time base discards what is pending and placed but unpublished, and reports their number"_test = [] {
         const HostTimeBase host{.startNs = static_cast<std::int64_t>(kWrStart), .sampleRate = 1e6};
         TimingMatcher      matcher{.timeout = 10ms};
-        const auto         first = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("SOFT", kWrStart + 40 * kMs, false)}, std::vector<std::size_t>{20'001}, 0UZ, 0UZ, 40'000UZ, host); // nothing published yet
+        const auto         first = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("SOFT", kWrStart + 40 * kMs, false)}, std::vector<std::size_t>{20'001}, {.publishEnd = 0UZ, .acquiredEnd = 40'000UZ}, host); // nothing published yet
         expect(first.tags.empty());
         expect(eq(matcher.reset(), 2UZ)) << "E0 placed on its edge, SOFT pending: both unpublished";
-        expect(matcher.match({}, {}, 0UZ, 100'000UZ, 100'000UZ, host).tags.empty()) << "nothing of the old time base is published";
+        expect(matcher.match({}, {}, {.publishEnd = 100'000UZ, .acquiredEnd = 100'000UZ}, host).tags.empty()) << "nothing of the old time base is published";
     };
 };
 

@@ -51,7 +51,7 @@ void timingTests(std::string_view family, const TimingScenarios& scenarios) {
         };
     };
     boost::ut::test(std::format("{} streamingWithTimingSampleRate", family)) = streaming(scenarios.triggerChannel) | scenarios.streamingRates;
-    if (!scenarios.digitalTrigger.empty()) {
+    if (!scenarios.digitalTrigger.empty() && picoscopePresence<TPSImpl>().digitalPorts) { // a mixed-signal model
         boost::ut::test(std::format("{} streamingWithTimingDigitalTriggerSampleRate", family)) = streaming(scenarios.digitalTrigger) | scenarios.streamingRates;
     }
     boost::ut::test(std::format("{} triggeredTimingAcquisition", family)) = triggered(scenarios.triggerChannel) | scenarios.triggeredRates;
