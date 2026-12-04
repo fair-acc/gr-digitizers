@@ -14,20 +14,15 @@ struct Picoscope5000a {
     static constexpr std::underlying_type_t<PS5000A_CHANNEL> kDigiPort0        = PS5000A_DIGITAL_PORT0;
 
     using ChannelType            = PS5000A_CHANNEL;
-    using ConditionType          = PS5000A_CONDITION;
     using CouplingType           = PS5000A_COUPLING;
     using RangeType              = PS5000A_RANGE;
-    using ChannelRangeType       = RangeType;
     using ThresholdDirectionType = PS5000A_THRESHOLD_DIRECTION;
-    using TriggerStateType       = PS5000A_TRIGGER_STATE;
     // using TriggerChannelProperties = PS5000A_TRIGGER_CHANNEL_PROPERTIES_V2;
-    using TriggerConditionsType = PS5000A_TRIGGER_CONDITIONS;
-    using ConditionsInfoType    = PS5000A_CONDITIONS_INFO;
-    using TimeUnitsType         = PS5000A_TIME_UNITS;
-    using StreamingReadyType    = ps5000aStreamingReady;
-    using BlockReadyType        = ps5000aBlockReady;
-    using RatioModeType         = PS5000A_RATIO_MODE;
-    using DeviceResolutionType  = PS5000A_DEVICE_RESOLUTION;
+    using TimeUnitsType        = PS5000A_TIME_UNITS;
+    using StreamingReadyType   = ps5000aStreamingReady;
+    using BlockReadyType       = ps5000aBlockReady;
+    using RatioModeType        = PS5000A_RATIO_MODE;
+    using DeviceResolutionType = PS5000A_DEVICE_RESOLUTION;
 
     static constexpr DeviceResolutionType kOpenResolution = PS5000A_DR_8BIT; // the unit is opened at
     using NSamplesType                                    = int32_t;
@@ -72,10 +67,13 @@ struct Picoscope5000a {
         return PS5000A_MAX_TIME_UNITS;
     }
 
+    static constexpr detail::TimebaseLayout kTimebaseLayout8Bit{.fastClockHz = 1e9, .firstTimebase = 0U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
+    static constexpr float                  kMaxSampleRate = detail::fastestSampleRate(kTimebaseLayout8Bit); // the block's `sample_rate` limit: 8 bit is the fastest resolution
+
     /// the timebase table at an ADC resolution (picoscope-5000-series-a-api-programmers-guide.pdf, p. 28)
     [[nodiscard]] static std::expected<detail::TimebaseLayout, Error> timebaseLayout(DeviceResolutionType resolution) {
         switch (resolution) {
-        case PS5000A_DR_8BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 0U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
+        case PS5000A_DR_8BIT: return kTimebaseLayout8Bit;
         case PS5000A_DR_12BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 1U, .firstLinearTimebase = 4U, .linearClockHz = 62.5e6, .linearOffset = 3};
         case PS5000A_DR_14BIT:
         case PS5000A_DR_15BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 3U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
@@ -140,8 +138,6 @@ struct Picoscope5000a {
 
     PICO_STATUS openUnitProgress(std::int16_t* progressPercent, std::int16_t* complete) { return ps5000aOpenUnitProgress(&_handle, progressPercent, complete); }
 
-    [[nodiscard]] bool isOpened() const { return _handle > 0; }
-
     [[nodiscard]] PICO_STATUS closeUnit() const { return ps5000aCloseUnit(_handle); }
 
     [[nodiscard]] PICO_STATUS changePowerSource(PICO_STATUS powerstate) const { return ps5000aChangePowerSource(_handle, powerstate); }
@@ -156,31 +152,9 @@ struct Picoscope5000a {
 
     PICO_STATUS getNoOfProcessedCaptures(uint32_t* nProcessedCaptures) const { return ps5000aGetNoOfProcessedCaptures(_handle, nProcessedCaptures); }
 
-    [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, ChannelRangeType range, float analogOffset) const { return ps5000aSetChannel(_handle, channel, enabled, type, range, analogOffset); }
-
-    static int maxChannel() { return PS5000A_MAX_CHANNELS; }
-
-    static int extTriggerMaxValue() { return PS5000A_EXT_MAX_VALUE; }
-
-    static int extTriggerMinValue() { return PS5000A_EXT_MIN_VALUE; }
-
-    static float extTriggerMaxValueVoltage() { return 5.f; }
-
-    static float extTriggerMinValueVoltage() { return -5.f; }
-
-    static CouplingType analogCoupling() { return PS5000A_AC; }
-
-    static TriggerStateType conditionDontCare() { return PS5000A_CONDITION_DONT_CARE; }
-    static TriggerStateType conditionTrue() { return PS5000A_CONDITION_TRUE; }
-    static TriggerStateType conditionFalse() { return PS5000A_CONDITION_FALSE; }
-
-    static ConditionsInfoType conditionsInfoClear() { return PS5000A_CLEAR; }
-
-    static ConditionsInfoType conditionsInfoAdd() { return PS5000A_ADD; }
+    [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, RangeType range, float analogOffset) const { return ps5000aSetChannel(_handle, channel, enabled, type, range, analogOffset); }
 
     [[nodiscard]] PICO_STATUS setSimpleTrigger(int16_t enable, ChannelType source, int16_t threshold, ThresholdDirectionType direction, uint32_t delay, int16_t autoTriggerMs) const { return ps5000aSetSimpleTrigger(_handle, enable, source, threshold, direction, delay, autoTriggerMs); }
-
-    PICO_STATUS setTriggerChannelConditions(ConditionType* conditions, int16_t nConditions, ConditionsInfoType info) const { return ps5000aSetTriggerChannelConditionsV2(_handle, conditions, nConditions, info); }
 
     [[nodiscard]] PICO_STATUS driverStop() const { return ps5000aStop(_handle); }
 
@@ -217,8 +191,6 @@ struct Picoscope5000a {
     PICO_STATUS runStreaming(uint32_t* sampleInterval, TimeUnitsType timeUnits, uint32_t maxPreTriggerSamples, uint32_t maxPostTriggerSamples, int16_t autoStop, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t overviewBufferSize) const { return ps5000aRunStreaming(_handle, sampleInterval, timeUnits, maxPreTriggerSamples, maxPostTriggerSamples, autoStop, downSampleRatio, downSampleRatioMode, overviewBufferSize); }
 
     PICO_STATUS getStreamingLatestValues(StreamingReadyType ready, void* param) const { return ps5000aGetStreamingLatestValues(_handle, ready, param); }
-
-    PICO_STATUS getValues(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t segmentIndex, int16_t* overflow) const { return ps5000aGetValues(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, segmentIndex, overflow); }
 
     PICO_STATUS getValuesBulk(uint32_t* noOfSamples, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, int16_t* overflow) const { return ps5000aGetValuesBulk(_handle, noOfSamples, fromSegmentIndex, toSegmentIndex, downSampleRatio, downSampleRatioMode, overflow); }
     /// samples from the first capture's trigger to each capture's of segments `from` … `to` (the driver's `timeStampCounter`)

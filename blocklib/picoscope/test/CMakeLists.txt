@@ -36,6 +36,8 @@ set_tests_properties(qa_Picoscope PROPERTIES ENVIRONMENT QA_PICOSCOPE_RUN_ALL=1)
 add_ut_device_test(qa_PicoscopeAPI 600)
 add_ut_test_tool(qa_PicoscopePerformanceMonitor)
 add_ut_test(qa_TimingMatcher)
+add_ut_test(qa_PicoscopeFunctions)
+add_ut_device_test(qa_PicoscopeDriverContract 300)
 add_ut_test(qa_SimulatedPicoscope)
 add_ut_test(qa_PicoscopeSignalGenerator)
 

@@ -4,7 +4,10 @@
 #include <boost/ut.hpp>
 
 #include <gnuradio-4.0/Block.hpp>
+#include <gnuradio-4.0/Graph.hpp>
+#include <gnuradio-4.0/Scheduler.hpp>
 #include <gnuradio-4.0/Tensor.hpp>
+#include <gnuradio-4.0/testing/TagMonitors.hpp>
 
 #include <fair/picoscope/Picoscope3000a.hpp>
 #include <fair/picoscope/Picoscope4000a.hpp>
@@ -52,6 +55,41 @@ template<typename TCondition>
     }
     return condition();
 }
+
+/// the sink the tests read samples and tags from
+template<typename T>
+using BulkTagSink = gr::testing::TagSink<T, gr::testing::ProcessFunction::USE_PROCESS_BULK>;
+
+/// a test's scheduler: `run()` takes its graph to RUNNING; `stop()` stops it, unless it stopped itself, and waits until it has.
+/// The sinks belong to the scheduler: they are read while it exists
+template<gr::scheduler::ExecutionPolicy policy = gr::scheduler::ExecutionPolicy::multiThreaded>
+struct RunningGraph {
+    gr::scheduler::Simple<policy> scheduler;
+
+    void exchange(gr::Graph graph) {
+        std::ignore                    = scheduler.exchange(std::move(graph));
+        scheduler.house_keeping_policy = gr::HouseKeepPolicy::Light; // scheduler-driven housekeeping clears DataSet slots a downstream sink is still copying (GR4 race, intermittent SIGSEGV)
+    }
+
+    void run() {
+        using namespace boost::ut;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::INITIALISED).has_value()) << fatal;
+        expect(scheduler.changeStateTo(gr::lifecycle::State::RUNNING).has_value()) << fatal;
+    }
+
+    void run(gr::Graph graph) {
+        exchange(std::move(graph));
+        run();
+    }
+
+    void stop() {
+        using namespace boost::ut;
+        if (scheduler.state() != gr::lifecycle::State::STOPPED) {
+            expect(scheduler.changeStateTo(gr::lifecycle::State::REQUESTED_STOP).has_value()) << fatal;
+        }
+        expect(awaitCondition(std::chrono::seconds(5), [this] { return scheduler.state() == gr::lifecycle::State::STOPPED; })) << "the scheduler did not stop" << fatal;
+    }
+};
 
 /// emits `waveform` once, as one tensor item
 struct WaveformSource : gr::Block<WaveformSource> {
@@ -105,8 +143,11 @@ inline constexpr std::string_view kPicoUsbVendorId = "0ce9"; // Pico Technology 
 
 struct DevicePresence {
     bool        present = false;
-    std::string serials{}; // as reported by the family's `enumerateUnits`
-    std::string reason{};  // why the hardware counts as absent; empty when present
+    std::string serials{};            // as reported by the family's `enumerateUnits`
+    std::string reason{};             // why the hardware counts as absent; empty when present
+    std::string model{};              // the variant of the unit opened first
+    bool        digitalPorts = false; // the family's digital inputs: only its mixed-signal (MSO) models have them, as `PicoscopeUnit` reads it
+    bool        usbPowered   = false; // a 4-channel unit without its DC supply: channels C and D are off
 };
 
 /// stage 1: `true` when sysfs lists a Pico Technology USB device, or when sysfs cannot be read (the driver decides then)
@@ -125,6 +166,25 @@ struct DevicePresence {
     return false;
 }
 
+/// `openUnit` as `PicoscopeUnit` takes it: a 4-channel unit without its DC supply, or a USB 3.0 unit on a USB 2.0 port,
+/// opens with that status and runs once the power source is confirmed. A 5444B on USB power answers that confirmation
+/// `PICO_NOT_RESPONDING`, yet takes it: a second one is refused as already in effect (measured; `PicoscopeUnit` retries)
+template<PicoscopeImplementationLike TPSImpl>
+[[nodiscard]] PICO_STATUS openUnitConfirmed(TPSImpl& picoscope, bool* onUsbPower = nullptr) {
+    const PICO_STATUS status = picoscope.openUnit("");
+    if (onUsbPower != nullptr) {
+        *onUsbPower = status == PICO_POWER_SUPPLY_NOT_CONNECTED;
+    }
+    if (status != PICO_POWER_SUPPLY_NOT_CONNECTED && status != PICO_USB3_0_DEVICE_NON_USB3_0_PORT) {
+        return status;
+    }
+    if (const PICO_STATUS confirmed = picoscope.changePowerSource(status); confirmed != PICO_NOT_RESPONDING) {
+        return confirmed;
+    }
+    const PICO_STATUS again = picoscope.changePowerSource(status);
+    return again == PICO_POWER_SUPPLY_REQUEST_INVALID ? PICO_OK : again;
+}
+
 template<PicoscopeImplementationLike TPSImpl>
 [[nodiscard]] DevicePresence probePicoscope() {
     if (!hasPicoUsbDevice()) {
@@ -141,16 +201,22 @@ template<PicoscopeImplementationLike TPSImpl>
     std::string serials(reinterpret_cast<const char*>(serialBuffer.data()), serialChars);
     serials.erase(serials.find_last_not_of('\0') + 1UZ); // the length may include the terminating NUL
 
-    TPSImpl           scope{};
-    const PICO_STATUS openStatus = scope.openUnit("");
-    // the wrapper treats these two as opened, with the power source still to be changed
-    if (openStatus != PICO_OK && openStatus != PICO_POWER_SUPPLY_NOT_CONNECTED && openStatus != PICO_USB3_0_DEVICE_NON_USB3_0_PORT) {
+    TPSImpl scope{};
+    bool    usbPowered = false;
+    if (const PICO_STATUS openStatus = openUnitConfirmed(scope, &usbPowered); openStatus != PICO_OK) {
         return {.serials = std::move(serials), .reason = std::format("openUnit failed: {}", detail::getErrorMessage(openStatus))};
+    }
+    std::array<std::int8_t, 50> variant{};
+    std::int16_t                length = 0;
+    std::string                 model;
+    if (scope.getUnitInfo(variant.data(), static_cast<std::int16_t>(variant.size()), &length, PICO_VARIANT_INFO) == PICO_OK && length > 1) {
+        model.assign(reinterpret_cast<const char*>(variant.data()), static_cast<std::size_t>(std::min<std::int16_t>(length, static_cast<std::int16_t>(variant.size()))) - 1UZ);
     }
     if (const PICO_STATUS closeStatus = scope.closeUnit(); closeStatus != PICO_OK) {
         return {.serials = std::move(serials), .reason = std::format("closeUnit failed: {}", detail::getErrorMessage(closeStatus))};
     }
-    return {.present = true, .serials = std::move(serials)};
+    const bool digitalPorts = TPSImpl::kNDigitalChannels > 0UZ && model.contains("MSO");
+    return {.present = true, .serials = std::move(serials), .model = std::move(model), .digitalPorts = digitalPorts, .usbPowered = usbPowered};
 }
 
 /// cached result of `probePicoscope<TPSImpl>()`, reported once on first use
