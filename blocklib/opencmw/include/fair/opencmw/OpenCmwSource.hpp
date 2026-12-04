@@ -88,7 +88,7 @@ struct OpenCmwSource : gr::Block<OpenCmwSource> {
             res.try_emplace("header", header);
             std::lock_guard guard{mutex};
             updates.push(std::move(res));
-            this->progress->incrementAndGet();
+            this->notifyProgress(); // wakes a parked scheduler: called on the client's thread
         });
     }
 
@@ -107,7 +107,7 @@ struct OpenCmwSource : gr::Block<OpenCmwSource> {
             if (verbose_console) {
                 std::println("OpenCmwSource: publish update(s): {}", updates.front());
             }
-            *(output.begin() + written) = updates.front();
+            *(output.begin() + static_cast<std::ptrdiff_t>(written)) = updates.front();
             ++written;
             updates.pop();
         }
@@ -142,7 +142,7 @@ struct ExtractFromMap : gr::Block<ExtractFromMap<T>> {
                         if (nOut + maybeTensor->size() >= output.size()) {
                             break;
                         }
-                        std::copy(maybeTensor->begin(), maybeTensor->end(), output.begin() + nOut);
+                        std::ranges::copy(*maybeTensor, output.begin() + static_cast<std::ptrdiff_t>(nOut));
                         nOut += maybeTensor->size();
                     } else {
                         std::println("field {1} exists, but has unsupported field type: {2}, supported: {0} or Tensor<{0}>", gr::meta::type_name<T>(), fieldname.value, magic_enum::enum_name<gr::pmt::ValueType>(maybeData->find_value(fieldname.value).value_or(gr::pmt::Value{}).value_type()));
@@ -152,7 +152,7 @@ struct ExtractFromMap : gr::Block<ExtractFromMap<T>> {
             ++nIn;
         }
         output.publish(nOut);
-        input.consume(nIn);
+        std::ignore = input.consume(nIn);
         return nOut > 0 ? gr::work::Status::OK : (nIn > 0 ? gr::work::Status::INSUFFICIENT_OUTPUT_ITEMS : gr::work::Status::INSUFFICIENT_INPUT_ITEMS);
     }
 };

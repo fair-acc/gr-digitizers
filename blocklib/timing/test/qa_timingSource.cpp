@@ -1,10 +1,15 @@
+#include <algorithm>
 #include <boost/ut.hpp>
+#include <cmath>
 #include <fair/timing/TimingSource.hpp>
 #include <format>
 #include <gnuradio-4.0/Scheduler.hpp>
 #include <gnuradio-4.0/basic/ConverterBlocks.hpp>
 #include <gnuradio-4.0/testing/TagMonitors.hpp>
 #include <latch>
+#include <ranges>
+
+#include "TimingTestHelper.hpp"
 
 using namespace std::string_literals;
 using namespace std::chrono_literals;
@@ -78,6 +83,110 @@ const suite TimingBlockHelpers = [] {
     };
 };
 
+/// a TimingSource without a timing receiver: events are delivered straight into its event buffer, its output is read back directly
+struct OfflineTimingSource {
+    gr::timing::TimingSource                                source;
+    decltype(source.out.buffer().streamBuffer.new_reader()) reader;
+    decltype(source.out.buffer().tagBuffer.new_reader())    tagReader;
+    std::vector<std::pair<std::size_t, gr::property_map>>   tags; // read so far: (sample index, map)
+
+    explicit OfflineTimingSource(float sampleRate)
+        : reader([this] {
+              expect(source.out.resizeBuffer(65536UZ).has_value()) << fatal;
+              return source.out.buffer().streamBuffer.new_reader();
+          }()),
+          tagReader(source.out.buffer().tagBuffer.new_reader()) {
+        source.sample_rate      = sampleRate;
+        source._timing.simulate = true; // the timing clock reads the host clock
+    }
+
+    void deliver(std::uint64_t timeTai, std::uint64_t localTime = 0U) {
+        auto data         = source._timing.snoop_writer.reserve<gr::SpanReleasePolicy::ProcessAll>(1UZ);
+        data[0]           = Timing::Event{timeTai, 0x112d100000000000UL}; // 301:256
+        data[0].localTime = localTime;
+    }
+
+    /// one `processBulk` into an output with room for `room` samples; the samples it published
+    std::size_t publishInto(std::size_t room) {
+        const std::size_t before = reader.available();
+        {
+            auto outSpan = source.out.tryReserve<gr::SpanReleasePolicy::ProcessNone>(room);
+            expect(eq(outSpan.size(), room)) << fatal;
+            expect(source.processBulk(outSpan) == gr::work::Status::OK);
+        }
+        auto newTags = tagReader.get(tagReader.available());
+        for (const gr::Tag& tag : newTags) {
+            tags.emplace_back(tag.index, gr::property_map(tag.map));
+        }
+        expect(newTags.consume(newTags.size()));
+        return reader.available() - before;
+    }
+};
+
+const suite<"TimingSource without a timing receiver"> TimingSourceOffline = [] {
+    constexpr std::uint64_t kMs = 1'000'000UL;
+
+    "a burst of more events than the output has room for is published over several calls, none lost"_test = [] {
+        OfflineTimingSource timing(0.f); // one sample per event
+        for (std::uint64_t k = 0U; k < 20U; ++k) {
+            timing.deliver((100U + k) * kMs);
+        }
+        std::vector<std::size_t> published;
+        for (std::size_t call = 0UZ; call < 3UZ; ++call) {
+            published.push_back(timing.publishInto(8UZ));
+        }
+        expect(published == std::vector<std::size_t>{8UZ, 8UZ, 4UZ}) << std::format("published per call: {}", published);
+        const auto triggerTimes = timing.tags | std::views::transform([](const auto& tag) { return tag.second.template value_or<std::uint64_t>(gr::tag::kTriggerTime, 0UL); }) | std::ranges::to<std::vector>();
+        const auto expected     = std::views::iota(0UL, 20UL) | std::views::transform([](std::uint64_t k) { return gr::timing::taiNsToUtcNs((100U + k) * kMs); }) | std::ranges::to<std::vector>();
+        expect(triggerTimes == expected) << "each event once, in order";
+    };
+
+    "catching up after a stall writes no more samples than the output has room for, and places a later event as with room for all"_test = [] {
+        const auto eventAfterStall = [](std::size_t room, std::size_t nCalls) { // an event 150.5 ms after a start 10 s (about 10 000 samples) ago
+            OfflineTimingSource timing(1000.f);
+            timing.source._startTime = gr::timing::TimingSource::TimePoint(std::chrono::nanoseconds(timing.source._timing.currentTimeTAI())) - std::chrono::seconds(10);
+            timing.deliver(static_cast<std::uint64_t>(timing.source._startTime.time_since_epoch().count()) + 150'500'000UL);
+            std::vector<std::size_t> published;
+            for (std::size_t call = 0UZ; call < nCalls; ++call) {
+                published.push_back(timing.publishInto(room));
+            }
+            expect(eq(timing.tags.size(), 1UZ) >> fatal);
+            return std::tuple{published, timing.tags[0].first, timing.tags[0].second.template value_or<float>(gr::tag::kTriggerOffset, -1.f)};
+        };
+        const auto [publishedSmall, indexSmall, offsetSmall] = eventAfterStall(100UZ, 2UZ);
+        const auto [publishedLarge, indexLarge, offsetLarge] = eventAfterStall(1000UZ, 1UZ);
+        expect(publishedSmall == std::vector<std::size_t>{100UZ, 100UZ}) << std::format("published per call: {}", publishedSmall);
+        expect(publishedLarge == std::vector<std::size_t>{1000UZ}) << std::format("published per call: {}", publishedLarge);
+        expect(eq(indexSmall, indexLarge) && eq(offsetSmall, offsetLarge)) << std::format("event at {} (+{} s), with room for all at {} (+{} s)", indexSmall, offsetSmall, indexLarge, offsetLarge);
+    };
+
+    "an event is tagged on its own sample, the last one not after it, with the time from that sample to the event as trigger_offset"_test = [] {
+        OfflineTimingSource timing(1000.f); // sample k: k ms after the start
+        timing.source._startTime = gr::timing::TimingSource::TimePoint(std::chrono::nanoseconds(timing.source._timing.currentTimeTAI())) - std::chrono::seconds(10);
+        const auto start         = static_cast<std::uint64_t>(timing.source._startTime.time_since_epoch().count());
+        for (const std::uint64_t atUs : {150'000U, 150'500U, 152'300U, 160'999U}) {
+            timing.deliver(start + atUs * 1'000U);
+        }
+        expect(ge(timing.publishInto(1000UZ), 161UZ)) << fatal;
+        const std::vector<std::pair<std::size_t, float>> expected{{150UZ, 0.f}, {150UZ, 0.5e-3f}, {152UZ, 0.3e-3f}, {160UZ, 0.999e-3f}};
+        const auto                                       tagged = timing.tags | std::views::transform([](const auto& tag) { return std::pair{tag.first, tag.second.template value_or<float>(gr::tag::kTriggerOffset, -1.f)}; }) | std::ranges::to<std::vector>();
+        expect(tagged.size() == expected.size() && std::ranges::equal(tagged, expected, [](const auto& got, const auto& want) { return got.first == want.first && std::abs(got.second - want.second) < 1e-6f; })) << std::format("(sample, trigger_offset [s]) {}, expected {}", tagged, expected);
+    };
+
+    "each event carries the host time it reached the process at, not the time of the call publishing it"_test = [] {
+        OfflineTimingSource     timing(0.f);
+        constexpr std::uint64_t kFirstArrival = 1'000'000'000'000UL;
+        timing.deliver(100U * kMs, kFirstArrival);
+        timing.deliver(120U * kMs, kFirstArrival + 20U * kMs);
+        expect(eq(timing.publishInto(8UZ), 2UZ));
+        const auto localTimes = timing.tags | std::views::transform([](const auto& tag) {
+            const auto meta = tag.second.template get_if<gr::property_map>(gr::tag::kTriggerMetaInfo);
+            return meta ? (*meta).template value_or<std::uint64_t>(gr::tag::kLocalTime, 0UL) : 0UL;
+        }) | std::ranges::to<std::vector>();
+        expect(localTimes == std::vector<std::uint64_t>{kFirstArrival, kFirstArrival + 20U * kMs}) << std::format("local times {}", localTimes);
+    };
+};
+
 std::thread dispatchSimulatedTiming(std::size_t n = 30, std::size_t schedule_dt = 200'000'000UL, std::size_t schedule_offset = 500'000'000UL) {
     return std::thread([=]() {
         static std::size_t uniqueId;
@@ -128,14 +237,6 @@ std::thread dispatchSimulatedTiming(std::size_t n = 30, std::size_t schedule_dt 
 }
 
 const suite TimingBlock = [] {
-    // boost::ext::ut::cfg<override> = {.tag = {"timing-hardware"}};
-
-    constexpr static auto getBPID = [](gr::Tag& tag) -> std::optional<uint16_t> {
-        auto BPIDValue = tag.map.get_if<gr::property_map>(gr::tag::kTriggerMetaInfo).value_or(gr::property_map{}).find_value("BPID").value_or(gr::pmt::Value{});
-        assert(BPIDValue.template holds<uint16_t>());
-        return BPIDValue.value_or(uint16_t{});
-    };
-
     constexpr static auto verboseUpdateMessages = [](auto& sink) {
         std::print("received{} timing tags and {} samples!\noutput: {}\n", sink._tags.size(), sink._samples.size(), sink._samples);
         if (!sink._tags.empty()) {
@@ -172,13 +273,13 @@ const suite TimingBlock = [] {
 
     constexpr static auto extractSamplePattern = [](const auto& samples) {
         std::vector<int> result;
-        std::size_t      lastValue = 0;
+        int              lastValue = 0;
         std::size_t      count     = 0;
         for (auto sample : samples) {
-            auto value = sample >> 2;
+            const int value = sample >> 2;
             if (value != lastValue) {
                 if (count > 3900UL && count < 4100UL) {
-                    result.push_back(static_cast<int>(lastValue));
+                    result.push_back(lastValue);
                 }
                 lastValue = value;
                 count     = 1;
@@ -187,12 +288,12 @@ const suite TimingBlock = [] {
             }
         }
         if (count > 3900UL && count < 4100UL) {
-            result.push_back(static_cast<int>(lastValue));
+            result.push_back(lastValue);
         }
         return result;
     };
 
-    tag("timing-hardware") / "test_events_and_samples"_test = [] {
+    timingHardware() / "test_events_and_samples"_test = [] {
         using namespace gr;
         using namespace gr::testing;
 
@@ -241,7 +342,7 @@ const suite TimingBlock = [] {
         }
     };
 
-    tag("timing-hardware") / "test_events_only"_test = [] {
+    timingHardware() / "test_events_only"_test = [] {
         using namespace gr;
         using namespace gr::testing;
 
@@ -290,7 +391,7 @@ const suite TimingBlock = [] {
                 }
             }
         }
-        expect(approx(nIO, 24, 2)) << "Wrong number of IO tags";
+        expect(approx(nIO, 24UZ, 2UZ)) << "Wrong number of IO tags";
 
         std::size_t nEventIO = 0;
         for (const auto& [sample, tag] : std::views::zip(sink._samples, sink._tags)) {
@@ -301,7 +402,7 @@ const suite TimingBlock = [] {
                 }
             }
         }
-        expect(approx(nEventIO, 30, 2)) << "Wrong number of event triggered IO tags";
+        expect(approx(nEventIO, 30UZ, 2UZ)) << "Wrong number of event triggered IO tags";
 
         if (verbose) {
             verboseUpdateMessages(sink);
