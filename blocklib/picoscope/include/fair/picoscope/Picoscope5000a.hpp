@@ -2,6 +2,7 @@
 #define FAIR_PICOSCOPE_PICOSCOPE5000A_HPP
 
 #include <fair/picoscope/PicoscopeAPI.hpp>
+#include <span>
 
 #include <ps5000aApi.h>
 
@@ -13,27 +14,24 @@ struct Picoscope5000a {
     static constexpr std::underlying_type_t<PS5000A_CHANNEL> kDigiPort0        = PS5000A_DIGITAL_PORT0;
 
     using ChannelType            = PS5000A_CHANNEL;
-    using ConditionType          = PS5000A_CONDITION;
     using CouplingType           = PS5000A_COUPLING;
     using RangeType              = PS5000A_RANGE;
-    using ChannelRangeType       = RangeType;
     using ThresholdDirectionType = PS5000A_THRESHOLD_DIRECTION;
-    using TriggerStateType       = PS5000A_TRIGGER_STATE;
     // using TriggerChannelProperties = PS5000A_TRIGGER_CHANNEL_PROPERTIES_V2;
-    using TriggerConditionsType = PS5000A_TRIGGER_CONDITIONS;
-    using ConditionsInfoType    = PS5000A_CONDITIONS_INFO;
-    using TimeUnitsType         = PS5000A_TIME_UNITS;
-    using StreamingReadyType    = ps5000aStreamingReady;
-    using BlockReadyType        = ps5000aBlockReady;
-    using RatioModeType         = PS5000A_RATIO_MODE;
-    using DeviceResolutionType  = PS5000A_DEVICE_RESOLUTION;
-    using NSamplesType          = int32_t;
+    using TimeUnitsType        = PS5000A_TIME_UNITS;
+    using StreamingReadyType   = ps5000aStreamingReady;
+    using BlockReadyType       = ps5000aBlockReady;
+    using RatioModeType        = PS5000A_RATIO_MODE;
+    using DeviceResolutionType = PS5000A_DEVICE_RESOLUTION;
+
+    static constexpr DeviceResolutionType kOpenResolution = PS5000A_DR_8BIT; // the unit is opened at
+    using NSamplesType                                    = int32_t;
 
     int16_t _handle;
 
     static constexpr RatioModeType kRatioNone{PS5000A_RATIO_MODE_NONE};
 
-    static constexpr std::array<std::pair<ChannelName, ChannelType>, 8> kOutputs{{
+    static constexpr std::array<std::pair<ChannelName, ChannelType>, 6> kOutputs{{
         {ChannelName::A, PS5000A_CHANNEL_A},
         {ChannelName::B, PS5000A_CHANNEL_B},
         {ChannelName::C, PS5000A_CHANNEL_C},
@@ -69,104 +67,27 @@ struct Picoscope5000a {
         return PS5000A_MAX_TIME_UNITS;
     }
 
-    [[nodiscard]] constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) const {
-        // https://www.picotech.com/download/manuals/picoscope-5000-series-a-api-programmers-guide.pdf, page 28
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 8-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     0        | 1 ns                                 | 1 GHz (only one channel enabled)  |
-        // |     1        | 2 ns                                 | 500 MHz                           |
-        // |     2        | 4 ns                                 | 250 MHz                           |
-        // |  3 ... 2^32-1| (n–2) / 125,000,000                  | 125 MHz / (n-2)                   |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 12-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     1        | 2 ns                                 | 500 MHz (only one channel enabled)|
-        // |     2        | 4 ns                                 | 250 MHz                           |
-        // |     3        | 8 ns                                 | 125 MHz                           |
-        // |  4 ... 2^32-2| (n–3) / 62,500,000                   | 62.5 MHz / (n-3)                  |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 14-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     3        | 8 ns                                 | 125 MHz (single channel)          |
-        // |  4 ... 2^32-1| (n–2) / 125,000,000                  | 125 MHz / (n-2)                   |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 15-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     3        | 8 ns                                 | 125 MHz (up to two channels)      |
-        // |  4 ... 2^32-1| (n–2) / 125,000,000                  | 125 MHz / (n-2)                   |
-        //
-        // -----------------------------------------------------------------------------------------------------------------------
-        // 16-bit mode
-        // -----------------------------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)               | Sampling Frequency (fS)           |
-        // |--------------|--------------------------------------|-----------------------------------|
-        // |     4        | 16 ns                                | 62.5 MHz (one channel enabled)    |
-        // |  5 ... 2^32-2| (n–3) / 62,500,000                   | 62.5 MHz / (n-3)                  |
-        // -----------------------------------------------------------------------------------------------------------------------
+    static constexpr detail::TimebaseLayout kTimebaseLayout8Bit{.fastClockHz = 1e9, .firstTimebase = 0U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
+    static constexpr float                  kMaxSampleRate = detail::fastestSampleRate(kTimebaseLayout8Bit); // the block's `sample_rate` limit: 8 bit is the fastest resolution
+
+    /// the timebase table at an ADC resolution (picoscope-5000-series-a-api-programmers-guide.pdf, p. 28)
+    [[nodiscard]] static std::expected<detail::TimebaseLayout, Error> timebaseLayout(DeviceResolutionType resolution) {
+        switch (resolution) {
+        case PS5000A_DR_8BIT: return kTimebaseLayout8Bit;
+        case PS5000A_DR_12BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 1U, .firstLinearTimebase = 4U, .linearClockHz = 62.5e6, .linearOffset = 3};
+        case PS5000A_DR_14BIT:
+        case PS5000A_DR_15BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 3U, .firstLinearTimebase = 3U, .linearClockHz = 125e6, .linearOffset = 2};
+        case PS5000A_DR_16BIT: return detail::TimebaseLayout{.fastClockHz = 1e9, .firstTimebase = 4U, .firstLinearTimebase = 4U, .linearClockHz = 62.5e6, .linearOffset = 3};
+        }
+        return std::unexpected(Error(std::format("Unsupported device resolution: {}", static_cast<int>(resolution))));
+    }
+
+    [[nodiscard]] std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) const {
         DeviceResolutionType deviceResolution;
         if (const auto status = getDeviceResolution(&deviceResolution); status != PICO_OK) {
             return std::unexpected(Error(status));
         }
-
-        switch (deviceResolution) {
-        case PS5000A_DR_8BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 1.e9f) {
-                return TimebaseResult{0, 1.e9f};
-            } else if (desiredFreq >= 500.e6f) {
-                return TimebaseResult{1, 500.e6f};
-            } else if (desiredFreq >= 250.e6f) {
-                return TimebaseResult{2, 250.e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((125.e6f / desiredFreq) + 2); // n = (125 MHz / f_S) + 2;
-            const float actualFreq = 125.e6f / static_cast<float>(timebase - 2);
-            return TimebaseResult{timebase, actualFreq};
-        }
-
-        case PS5000A_DR_12BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 500.e6f) {
-                return TimebaseResult{1, 500.e6f};
-            } else if (desiredFreq >= 250.e6f) {
-                return TimebaseResult{2, 250.e6f};
-            } else if (desiredFreq >= 125.e6f) {
-                return TimebaseResult{3, 125.e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((62.5e6f / desiredFreq) + 3.f); // n = (62.5 MHz / f_S) + 3
-            const float actualFreq = 62.5e6f / static_cast<float>(timebase - 3);
-            return TimebaseResult{timebase, actualFreq};
-        }
-
-        case PS5000A_DR_14BIT:
-        case PS5000A_DR_15BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 125.e6f) {
-                return TimebaseResult{3, 125.e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((125.e6f / desiredFreq) + 2); // n = (125 MHz / f_S) + 2
-            const float actualFreq = 125.e6f / static_cast<float>(timebase - 2);
-            return TimebaseResult{timebase, actualFreq};
-        }
-
-        case PS5000A_DR_16BIT: {
-            if (desiredFreq <= 0.f || desiredFreq >= 62.5e6f) {
-                return TimebaseResult{4, 62.5e6f};
-            }
-            const auto  timebase   = static_cast<uint32_t>((62.5e6f / desiredFreq) + 3); // n = (62.5 MHz / f_S) + 3
-            const float actualFreq = 62.5e6f / static_cast<float>(timebase - 3);
-            return TimebaseResult{timebase, actualFreq};
-        }
-        }
-        return std::unexpected(Error(std::format("Unsupported device resolution: {}", static_cast<int>(deviceResolution))));
+        return timebaseLayout(deviceResolution).transform([desiredFreq](const detail::TimebaseLayout& layout) { return detail::nearestTimebase(layout, desiredFreq); });
     }
 
     static constexpr std::expected<CouplingType, Error> convertToCoupling(Coupling coupling) {
@@ -199,25 +120,23 @@ struct Picoscope5000a {
 
     PICO_STATUS getTimebase2(uint32_t timebase, int32_t noSamples, float* timeIntervalNanoseconds, int32_t* maxSamples, uint32_t segmentIndex) const { return ps5000aGetTimebase2(_handle, timebase, noSamples, timeIntervalNanoseconds, maxSamples, segmentIndex); }
 
-    PICO_STATUS openUnit(const std::string& serialNumber) { // TODO: do we need to make `resolution` a setting?
-        if (serialNumber.empty()) {                         // take any if no serial number is provided (useful for testing purposes)
-            return ps5000aOpenUnit(&_handle, nullptr, PS5000A_DR_8BIT);
+    PICO_STATUS openUnit(const std::string& serialNumber) {
+        if (serialNumber.empty()) { // take any if no serial number is provided (useful for testing purposes)
+            return ps5000aOpenUnit(&_handle, nullptr, kOpenResolution);
         } else {
-            return ps5000aOpenUnit(&_handle, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), PS5000A_DR_8BIT);
+            return ps5000aOpenUnit(&_handle, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), kOpenResolution);
         }
     }
 
     static PICO_STATUS openUnitAsync(std::int16_t* status, const std::string& serialNumber) {
         if (serialNumber.empty()) {
-            return ps5000aOpenUnitAsync(status, nullptr, PS5000A_DR_8BIT);
+            return ps5000aOpenUnitAsync(status, nullptr, kOpenResolution);
         } else {
-            return ps5000aOpenUnitAsync(status, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), PS5000A_DR_8BIT);
+            return ps5000aOpenUnitAsync(status, const_cast<int8_t*>(reinterpret_cast<const int8_t*>(serialNumber.data())), kOpenResolution);
         }
     }
 
     PICO_STATUS openUnitProgress(std::int16_t* progressPercent, std::int16_t* complete) { return ps5000aOpenUnitProgress(&_handle, progressPercent, complete); }
-
-    [[nodiscard]] bool isOpened() const { return _handle > 0; }
 
     [[nodiscard]] PICO_STATUS closeUnit() const { return ps5000aCloseUnit(_handle); }
 
@@ -233,33 +152,39 @@ struct Picoscope5000a {
 
     PICO_STATUS getNoOfProcessedCaptures(uint32_t* nProcessedCaptures) const { return ps5000aGetNoOfProcessedCaptures(_handle, nProcessedCaptures); }
 
-    [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, ChannelRangeType range, float analogOffset) const { return ps5000aSetChannel(_handle, channel, enabled, type, range, analogOffset); }
-
-    static int maxChannel() { return PS5000A_MAX_CHANNELS; }
-
-    static int extTriggerMaxValue() { return PS5000A_EXT_MAX_VALUE; }
-
-    static int extTriggerMinValue() { return PS5000A_EXT_MIN_VALUE; }
-
-    static float extTriggerMaxValueVoltage() { return 5.f; }
-
-    static float extTriggerMinValueVoltage() { return -5.f; }
-
-    static CouplingType analogCoupling() { return PS5000A_AC; }
-
-    static TriggerStateType conditionDontCare() { return PS5000A_CONDITION_DONT_CARE; }
-    static TriggerStateType conditionTrue() { return PS5000A_CONDITION_TRUE; }
-    static TriggerStateType conditionFalse() { return PS5000A_CONDITION_FALSE; }
-
-    static ConditionsInfoType conditionsInfoClear() { return PS5000A_CLEAR; }
-
-    static ConditionsInfoType conditionsInfoAdd() { return PS5000A_ADD; }
+    [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, RangeType range, float analogOffset) const { return ps5000aSetChannel(_handle, channel, enabled, type, range, analogOffset); }
 
     [[nodiscard]] PICO_STATUS setSimpleTrigger(int16_t enable, ChannelType source, int16_t threshold, ThresholdDirectionType direction, uint32_t delay, int16_t autoTriggerMs) const { return ps5000aSetSimpleTrigger(_handle, enable, source, threshold, direction, delay, autoTriggerMs); }
 
-    PICO_STATUS setTriggerChannelConditions(ConditionType* conditions, int16_t nConditions, ConditionsInfoType info) const { return ps5000aSetTriggerChannelConditionsV2(_handle, conditions, nConditions, info); }
-
     [[nodiscard]] PICO_STATUS driverStop() const { return ps5000aStop(_handle); }
+
+    [[nodiscard]] PICO_STATUS setSigGenBuiltIn(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, SignalType type, double frequency, uint32_t shots, SigGenTrigger trigger) const {
+        const auto waveType = detail::toWaveType(kWaveTypes, type);
+        if (!waveType) {
+            return PICO_INVALID_PARAMETER;
+        }
+        return ps5000aSetSigGenBuiltInV2(_handle, offsetMicroVolts, pkToPkMicroVolts, *waveType, frequency, frequency, 0., 0., PS5000A_UP, PS5000A_ES_OFF, shots, 0U, PS5000A_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS5000A_SIGGEN_SOFT_TRIG : PS5000A_SIGGEN_NONE, 0);
+    }
+
+    [[nodiscard]] PICO_STATUS setSigGenArbitrary(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, uint32_t deltaPhase, std::span<int16_t> waveform, uint32_t shots, SigGenTrigger trigger) const { return ps5000aSetSigGenArbitrary(_handle, offsetMicroVolts, pkToPkMicroVolts, deltaPhase, deltaPhase, 0U, 0U, waveform.data(), static_cast<int32_t>(waveform.size()), PS5000A_UP, PS5000A_ES_OFF, PS5000A_SINGLE, shots, 0U, PS5000A_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS5000A_SIGGEN_SOFT_TRIG : PS5000A_SIGGEN_NONE, 0); }
+
+    [[nodiscard]] PICO_STATUS sigGenFrequencyToPhase(double frequency, uint32_t bufferLength, uint32_t* phase) const { return ps5000aSigGenFrequencyToPhase(_handle, frequency, PS5000A_SINGLE, bufferLength, phase); }
+
+    [[nodiscard]] PICO_STATUS sigGenArbitraryMinMaxValues(int16_t* minValue, int16_t* maxValue, uint32_t* minLength, uint32_t* maxLength) const { return ps5000aSigGenArbitraryMinMaxValues(_handle, minValue, maxValue, minLength, maxLength); }
+
+    [[nodiscard]] PICO_STATUS sigGenSoftwareControl(int16_t state) const { return ps5000aSigGenSoftwareControl(_handle, state); }
+
+    static constexpr std::array<std::pair<SignalType, PS5000A_WAVE_TYPE>, 9> kWaveTypes{{
+        {SignalType::Sine, PS5000A_SINE},
+        {SignalType::Square, PS5000A_SQUARE},
+        {SignalType::Triangle, PS5000A_TRIANGLE},
+        {SignalType::RampUp, PS5000A_RAMP_UP},
+        {SignalType::RampDown, PS5000A_RAMP_DOWN},
+        {SignalType::Sinc, PS5000A_SINC},
+        {SignalType::Gaussian, PS5000A_GAUSSIAN},
+        {SignalType::HalfSine, PS5000A_HALF_SINE},
+        {SignalType::DcVoltage, PS5000A_DC_VOLTAGE},
+    }};
 
     PICO_STATUS runBlock(int32_t noOfPreTriggerSamples, int32_t noOfPostTriggerSamples, uint32_t timebase, int32_t* timeIndisposed, uint32_t segmentIndex, BlockReadyType ready, void* param) const { return ps5000aRunBlock(_handle, noOfPreTriggerSamples, noOfPostTriggerSamples, timebase, timeIndisposed, segmentIndex, ready, param); }
 
@@ -267,9 +192,9 @@ struct Picoscope5000a {
 
     PICO_STATUS getStreamingLatestValues(StreamingReadyType ready, void* param) const { return ps5000aGetStreamingLatestValues(_handle, ready, param); }
 
-    PICO_STATUS getValues(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t segmentIndex, int16_t* overflow) const { return ps5000aGetValues(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, segmentIndex, overflow); }
-
     PICO_STATUS getValuesBulk(uint32_t* noOfSamples, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, int16_t* overflow) const { return ps5000aGetValuesBulk(_handle, noOfSamples, fromSegmentIndex, toSegmentIndex, downSampleRatio, downSampleRatioMode, overflow); }
+    /// samples from the first capture's trigger to each capture's of segments `from` … `to` (the driver's `timeStampCounter`)
+    PICO_STATUS captureTimestamps(uint32_t fromSegmentIndex, uint32_t toSegmentIndex, std::span<std::uint64_t> samples) const { return detail::captureTimestamps(ps5000aGetTriggerInfoBulk, _handle, fromSegmentIndex, toSegmentIndex, samples); }
 
     PICO_STATUS getValuesOverlappedBulk(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, int16_t* overflow) const { return ps5000aGetValuesOverlappedBulk(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, fromSegmentIndex, toSegmentIndex, overflow); }
 

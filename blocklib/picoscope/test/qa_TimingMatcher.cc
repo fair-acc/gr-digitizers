@@ -1,716 +1,396 @@
 #include <boost/ut.hpp>
+
 #include <fair/picoscope/TimingMatcher.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
 #include <format>
-
-using namespace std::string_literals;
-using namespace std::chrono_literals;
-
-template<>
-struct std::formatter<gr::Tag> {
-    template<typename ParseContext>
-    constexpr auto parse(ParseContext& ctx) {
-        return ctx.begin();
-    }
-
-    template<typename FormatContext>
-    constexpr auto format(const gr::Tag& tag, FormatContext& ctx) const {
-        return std::format_to(ctx.out(), "  {}->{{ {} }}\n", tag.index, tag.map);
-    }
-};
+#include <functional>
+#include <numeric>
+#include <ranges>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace fair::picoscope::test {
+using fair::picoscope::timingmatcher::heldBackEnd;
+using fair::picoscope::timingmatcher::HostTimeBase;
+using fair::picoscope::timingmatcher::MatcherResult;
+using fair::picoscope::timingmatcher::StreamStartEstimate;
+using fair::picoscope::timingmatcher::TimingMatcher;
+using namespace std::chrono_literals;
+using namespace std::string_literals;
 
-// Helper to create expected Tags with owned property maps that stay in scope
-struct TagBuilder {
-    std::vector<gr::property_map> maps;
-    std::vector<gr::Tag>          tags;
+// the wire names the timing receivers and the downstream consumers use: pinned here, the constants elsewhere
+static_assert(kHwTriggerKey == "HW-TRIGGER" && kNLateEventsKey == "n_late_events" && kLocalClockDriftKey == "local_timing_clock_drift" && kUnknownEventName == "UNKNOWN_EVENT" && kNSkippedEdgesKey == "n_skipped_edges" && kUnconfirmedPairingFlag == "unconfirmed_pairing");
 
-    TagBuilder& add(std::size_t index, std::string_view name, std::uint64_t time, float offset, bool hwTrigger = true, std::optional<std::uint64_t> localTime = std::nullopt) {
-        maps.push_back({{gr::tag::kTriggerName.shortKey(), std::string(name)}, //
-            {gr::tag::kTriggerTime.shortKey(), time},                          //
-            {gr::tag::kTriggerOffset.shortKey(), offset},                      //
-            {gr::tag::kTriggerMetaInfo.shortKey(),                             //
-                gr::property_map{{"LOCAL-TIME", localTime.value_or(time)}, {"HW-TRIGGER", hwTrigger}}}});
-        tags.push_back({index, maps.back()});
-        return *this;
+constexpr std::int64_t  kMs      = 1'000'000;
+constexpr std::uint64_t kWrStart = 1'700'000'000'000'000'000ULL; // WR (= host) time of output sample 0, ns
+
+[[nodiscard]] gr::property_map timingTag(std::string name, std::uint64_t wrTime, bool announcesEdge) { return gr::property_map{{gr::tag::kTriggerName, std::move(name)}, {gr::tag::kTriggerTime, wrTime}, {gr::tag::kTriggerOffset, 0.f}, {gr::tag::kTriggerMetaInfo, gr::property_map{{std::string{kHwTriggerKey}, announcesEdge}}}}; }
+
+/// "NAME@index " of each tag, in order
+[[nodiscard]] std::string namesAndIndices(const MatcherResult& result) {
+    std::string out;
+    for (const auto& tag : result.tags) {
+        out += std::format("{}@{} ", tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{"?"}), tag.index);
     }
+    return out;
+}
 
-    std::vector<gr::Tag> build() { return tags; }
+[[nodiscard]] gr::property_map metaOf(const gr::property_map& map) { return map.value_or<gr::property_map>(gr::tag::kTriggerMetaInfo, gr::property_map{}); }
+
+[[nodiscard]] bool unconfirmed(const gr::property_map& map) { return metaOf(map).value_or<gr::property_map>(gr::tag::kAcquisitionFlags, gr::property_map{}).value_or<bool>(kUnconfirmedPairingFlag, false); }
+
+const boost::ut::suite<"TimingMatcher"> matcherTests = [] {
+    using namespace boost::ut;
+    const HostTimeBase host{.startNs = static_cast<std::int64_t>(kWrStart), .sampleRate = 1e6}; // 1 MS/s, host time exact
+
+    "events land on their edges: paired by host time first and flagged, then confirmed by the fitted time base"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector              tags{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("E1", kWrStart + 40 * kMs, true), timingTag("E2", kWrStart + 60 * kMs, true), timingTag("E3", kWrStart + 80 * kMs, true), timingTag("E4", kWrStart + 100 * kMs, true)};
+        std::vector<std::size_t> edges{20'000, 40'000, 60'000, 80'000, 100'000};
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 150'000UZ}, host);
+        expect(eq(namesAndIndices(result), "E0@20000 E1@40000 E2@60000 E3@80000 E4@100000 "s));
+        expect(result.tags.size() == 5UZ && unconfirmed(result.tags[0].map) && unconfirmed(result.tags[2].map) && !unconfirmed(result.tags[3].map) && !unconfirmed(result.tags[4].map)) << "the first three by host time, the rest by the fit";
+        expect(result.tags.size() == 5UZ && metaOf(result.tags[4].map).contains(kLocalClockDriftKey)) << "the fit's drift on a confirmed event";
+    };
+
+    "an event follows the device's clock: at −10 ppm the fit finds its edge 30 samples off the nominal rate, 3 s on at 1 MS/s"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        const auto               index = [](std::int64_t ns) { return static_cast<std::size_t>(std::llround(static_cast<double>(ns) * 1e-3 * (1.0 - 10e-6))); };
+        std::vector              tags{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("E1", kWrStart + 520 * kMs, true), timingTag("E2", kWrStart + 1020 * kMs, true), timingTag("LATER", kWrStart + 3020 * kMs, true)};
+        std::vector<std::size_t> edges{index(20 * kMs), index(520 * kMs), index(1020 * kMs), index(3020 * kMs)};
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 4'000'000UZ}, host);
+        expect(eq(namesAndIndices(result), std::format("E0@{} E1@{} E2@{} LATER@{} ", edges[0], edges[1], edges[2], edges[3]))) << std::format("{}", result.messages);
+        expect(result.tags.size() == 4UZ && approx(metaOf(result.tags[3].map).value_or<double>(kLocalClockDriftKey, 0.0), -10e-6, 1e-6)) << "drift −10 ppm";
+    };
+
+    "an event without edge sits on the sample of its WR time; trigger_offset dates that sample (negative: the event follows it)"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector              tags{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("E1", kWrStart + 40 * kMs, true), timingTag("E2", kWrStart + 60 * kMs, true), timingTag("SOFT", kWrStart + 70 * kMs + 400, false)};
+        std::vector<std::size_t> edges{20'000, 40'000, 60'000};
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 100'000UZ}, host);
+        expect(eq(namesAndIndices(result), "E0@20000 E1@40000 E2@60000 SOFT@70000 "s));
+        expect(result.tags.size() == 4UZ && approx(result.tags[3].map.value_or<float>(gr::tag::kTriggerOffset, 0.f), -0.4e-6f, 1e-9f)) << "sample 70000 is 0.4 µs before the event";
+    };
+
+    "an edge no event claims becomes UNKNOWN_EVENT once its sample is published, not before"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector<std::size_t> edges{30'000};
+        const auto               held = matcher.match({}, edges, {.publishEnd = 29'000UZ, .acquiredEnd = 50'000UZ}, host);
+        expect(held.tags.empty()) << "its sample is held";
+        const auto published = matcher.match({}, {}, {.firstUnpublished = 29'000UZ, .publishEnd = 31'000UZ, .acquiredEnd = 52'000UZ}, host);
+        expect(eq(namesAndIndices(published), "UNKNOWN_EVENT@30000 "s));
+    };
+
+    "an event whose sample is published already is late: dropped, logged, and counted in n_late_events of the next"_test = [&] {
+        TimingMatcher matcher{.timeout = 10ms};
+        const auto    late = matcher.match(std::vector{timingTag("SOFT", kWrStart + 10 * kMs, false)}, {}, {.firstUnpublished = 50'000UZ, .publishEnd = 60'000UZ, .acquiredEnd = 100'000UZ}, host);
+        expect(late.tags.empty() && eq(late.messages.size(), 1UZ)) << std::format("{}", late.messages);
+        const auto next = matcher.match(std::vector{timingTag("NEXT", kWrStart + 70 * kMs, false)}, {}, {.firstUnpublished = 60'000UZ, .publishEnd = 80'000UZ, .acquiredEnd = 100'000UZ}, host);
+        expect(next.tags.size() == 1UZ && eq(metaOf(next.tags[0].map).value_or<std::uint64_t>(kNLateEventsKey, 0U), 1UZ));
+    };
+
+    "an event waits while its host-time window is not acquired, then takes its edge"_test = [&] {
+        TimingMatcher matcher{.timeout = 10ms};
+        const auto    early = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true)}, {}, {.publishEnd = 0UZ, .acquiredEnd = 25'000UZ}, host); // the tag before its data
+        expect(early.tags.empty());
+        const auto later = matcher.match({}, std::vector<std::size_t>{20'001}, {.publishEnd = 40'000UZ, .acquiredEnd = 40'000UZ}, host);
+        expect(eq(namesAndIndices(later), "E0@20001 "s));
+    };
+
+    "two edges in an event's host-time window: reported, the event placed by host time and flagged"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector<std::size_t> edges{15'000, 21'000};
+        const auto               result = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true)}, edges, {.publishEnd = 50'000UZ}, host);
+        expect(eq(namesAndIndices(result), "UNKNOWN_EVENT@15000 E0@20000 UNKNOWN_EVENT@21000 "s));
+        expect(eq(result.messages.size(), 1UZ) && result.tags.size() == 3UZ && unconfirmed(result.tags[1].map)) << std::format("{}", result.messages);
+    };
+
+    "events with the same WR time share their edge, in arrival order"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector              tags{timingTag("A", kWrStart + 20 * kMs, true), timingTag("B", kWrStart + 20 * kMs, true)};
+        std::vector<std::size_t> edges{20'000};
+        const auto               result = matcher.match(tags, edges, {.publishEnd = 50'000UZ}, host);
+        expect(eq(namesAndIndices(result), "A@20000 B@20000 "s)) << std::format("{}", result.messages);
+    };
+
+    "an event without edge before a matched one, its tag arriving after the matched one's, is published before it"_test = [&] {
+        TimingMatcher matcher{.timeout = 10ms};
+        const auto    first = matcher.match(std::vector{timingTag("EDGE", kWrStart + 20 * kMs, true)}, std::vector<std::size_t>{20'000}, {.publishEnd = 0UZ, .acquiredEnd = 40'000UZ}, host);
+        expect(first.tags.empty()) << "held back";
+        const auto second = matcher.match(std::vector{timingTag("SOFT", kWrStart + 19'500'000, false)}, {}, {.publishEnd = 30'000UZ, .acquiredEnd = 40'000UZ}, host);
+        expect(eq(namesAndIndices(second), "SOFT@19500 EDGE@20000 "s)) << std::format("{}", second.messages);
+    };
+
+    "a late tag pairs an older event after a newer one: the fit's slope stays the device rate, an event without edge lands right"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector<std::size_t> edges{20'000, 40'000};
+        const auto               first = matcher.match(std::vector{timingTag("E1", kWrStart + 40 * kMs, true)}, edges, {.publishEnd = 0UZ, .acquiredEnd = 100'000UZ}, host); // E0's tag is late
+        expect(first.tags.empty());
+        const auto second = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("SOFT", kWrStart + 30 * kMs, false)}, {}, {.publishEnd = 60'000UZ, .acquiredEnd = 100'000UZ}, host);
+        expect(eq(namesAndIndices(second), "E0@20000 SOFT@30000 E1@40000 "s)) << std::format("{}", second.messages);
+    };
+
+    "the host time base follows the earliest poll estimate: a later delivery moves it by no more than 50 ppm of the time since"_test = [] {
+        StreamStartEstimate start;
+        start.update(1'010'000'000, 1'000'000, 1e6); // 1 s of samples, delivered 10 ms late
+        start.update(1'100'000'000, 1'099'000, 1e6); // 1 ms late: earlier
+        expect(eq(start.startNs.value_or(-1), 1'000'000));
+        start.update(1'200'000'000, 1'150'000, 1e6); // 50 ms late: 50 ppm of 100 ms
+        expect(eq(start.startNs.value_or(-1), 1'005'000));
+    };
+
+    "the host time base rises by at most 50 ppm per second: a slower device clock is followed, a stall is not"_test = [] {
+        StreamStartEstimate start;
+        start.update(1'000'000'000, 1'000'000, 1e6);
+        start.update(2'000'000'000, 1'999'990, 1e6); // −10 ppm: the estimate rises 10 µs within 1 s
+        expect(eq(start.startNs.value_or(-1), 10'000));
+        start.update(3'000'000'000, 2'989'990, 1e6); // a 10 ms stall would rise it 10 ms: held to 50 µs
+        expect(eq(start.startNs.value_or(-1), 60'000));
+    };
+
+    "a tag without trigger_time or HW-TRIGGER is reported and skipped"_test = [&] {
+        TimingMatcher matcher{.timeout = 10ms};
+        const auto    result = matcher.match(std::vector{gr::property_map{{gr::tag::kTriggerName, std::string{"BROKEN"}}}}, {}, {.publishEnd = 10'000UZ}, host);
+        expect(result.tags.empty() && eq(result.messages.size(), 1UZ));
+    };
+
+    "edges no event claims, on every sample (a noisy trigger): one UNKNOWN_EVENT per 100 µs, each counting the edges skipped since the previous"_test = [&] {
+        TimingMatcher            matcher{.timeout = 10ms};
+        std::vector<std::size_t> edges(10'000UZ);
+        std::iota(edges.begin(), edges.end(), 1'000UZ); // samples 1000 … 10999: 10 ms at 1 MS/s
+        const auto        result  = matcher.match({}, edges, {.publishEnd = 20'000UZ}, host);
+        const std::string indices = namesAndIndices(result);
+        expect(eq(result.tags.size(), 100UZ)) << indices.substr(0UZ, 200UZ);
+        expect(result.tags.size() == 100UZ && result.tags[0].index == 1'000UZ && result.tags[1].index == 1'100UZ && result.tags[99].index == 10'900UZ) << indices.substr(0UZ, 200UZ);
+        expect(result.tags.size() == 100UZ && !metaOf(result.tags[0].map).contains(kNSkippedEdgesKey) && eq(metaOf(result.tags[1].map).value_or<std::uint64_t>(kNSkippedEdgesKey, 0U), 99U)) << "the first stands for itself, the next for 99 skipped";
+        const auto next = matcher.match({}, std::vector<std::size_t>{30'000UZ}, {.firstUnpublished = 20'000UZ, .publishEnd = 40'000UZ}, host);
+        expect(next.tags.size() == 1UZ && eq(metaOf(next.tags[0].map).value_or<std::uint64_t>(kNSkippedEdgesKey, 0U), 99U)) << "the 99 after the last tag go to the next one";
+    };
+
+    "more events waiting for their samples than TimingMatcher::kMaxPending: the oldest are dropped and reported with their number"_test = [&] {
+        TimingMatcher                 matcher{.timeout = 10ms};
+        std::vector<gr::property_map> tags;
+        for (std::size_t i = 0UZ; i < TimingMatcher::kMaxPending + 100UZ; ++i) {
+            tags.push_back(timingTag(std::format("E{}", i), kWrStart + 100 * kMs + i * 1000U, true)); // beyond the acquired samples: they wait
+        }
+        const auto result = matcher.match(tags, {}, {.publishEnd = 1'000UZ, .acquiredEnd = 1'000UZ}, host);
+        expect(eq(matcher._pending.size(), TimingMatcher::kMaxPending));
+        expect(eq(matcher._pending.front().map.value_or<std::string>(gr::tag::kTriggerName, std::string{}), "E100"s)) << "the oldest went";
+        expect(std::ranges::any_of(result.messages, [](const std::string& message) { return message.contains("100 timing events"); })) << std::format("{}", result.messages);
+    };
 };
 
-const boost::ut::suite<"TimingMatchers"> TimingMatcherTests = [] {
+/// scenarios driven as `Picoscope::acquireStreaming` drives the matcher: a device sampling at
+/// fs·(1 + ppm) from WR time 0, polled every ms; the block's host time base (`StreamStartEstimate`) and hold-back (`heldBackEnd`,
+/// `kHoldBack`); every tag and edge handed over once. Truth: an event announcing an edge on it (the first sample at or after
+/// its WR time), one without on the sample of its WR time; ±1 sample. A glitch edge has no event: expected as UNKNOWN_EVENT.
+struct Event {
+    std::string  name;
+    std::int64_t wrTimeNs; // since device sample 0
+    bool         announcesEdge = true;
+    std::int64_t latencyNs     = 2 * kMs; // the tag reaches the block this much after the event
+};
+
+struct Scenario {
+    std::string                                      title;
+    double                                           fs            = 1e6;
+    double                                           clockPpm      = 0.0;
+    std::chrono::nanoseconds                         timeout       = 10ms;
+    std::int64_t                                     durationNs    = 1000 * kMs;
+    std::function<std::int64_t(std::int64_t hostNs)> dataLatencyNs = [](std::int64_t) { return 1 * kMs; }; // age of the newest sample a poll delivers
+    std::vector<Event>                               events;
+    std::vector<std::int64_t>                        glitchesNs{};   // WR times of edges without event
+    std::int64_t                                     judgedFromNs{}; // events before are not judged (see the scenario)
+};
+
+constexpr std::int64_t kHoldBack = 40 * kMs; // `matcher_hold_back` default
+
+[[nodiscard]] double      deviceRate(const Scenario& s) { return s.fs * (1.0 + s.clockPpm * 1e-6); }
+[[nodiscard]] std::size_t truthIndexAt(const Scenario& s, std::int64_t wrNs) { return static_cast<std::size_t>(std::ceil(static_cast<double>(wrNs) * deviceRate(s) * 1e-9 - 1e-9)); }
+
+struct Outcome {
+    std::vector<std::pair<std::size_t, std::string>> tags; // index, name
+    std::vector<std::string>                         messages;
+    std::size_t                                      published = 0UZ;
+};
+
+[[nodiscard]] Outcome runAsTheBlock(const Scenario& s) {
+    std::vector<const Event*> byArrival = s.events | std::views::transform([](const Event& e) { return &e; }) | std::ranges::to<std::vector>();
+    std::ranges::stable_sort(byArrival, {}, [](const Event* e) { return e->wrTimeNs + e->latencyNs; });
+    std::vector<std::size_t> edges;
+    for (const auto& e : s.events) {
+        if (e.announcesEdge) {
+            edges.push_back(truthIndexAt(s, e.wrTimeNs));
+        }
+    }
+    std::ranges::transform(s.glitchesNs, std::back_inserter(edges), [&s](std::int64_t g) { return truthIndexAt(s, g); });
+    std::ranges::sort(edges);
+
+    TimingMatcher       matcher{.timeout = s.timeout};
+    StreamStartEstimate start;
+    Outcome             out;
+    std::size_t         delivered = 0UZ, edgesHandedOver = 0UZ, acquired = 0UZ;
+    for (std::int64_t t = 1 * kMs; t <= s.durationNs; t += 1 * kMs) {
+        std::vector<gr::property_map> tags;
+        for (; delivered < byArrival.size() && byArrival[delivered]->wrTimeNs + byArrival[delivered]->latencyNs <= t; ++delivered) {
+            tags.push_back(timingTag(byArrival[delivered]->name, kWrStart + static_cast<std::uint64_t>(byArrival[delivered]->wrTimeNs), byArrival[delivered]->announcesEdge));
+        }
+        const std::size_t acquiredBefore = acquired;
+        acquired                         = std::max(acquired, static_cast<std::size_t>(std::max(0.0, std::floor(static_cast<double>(t - s.dataLatencyNs(t)) * deviceRate(s) * 1e-9))));
+        if (acquired > acquiredBefore) {
+            start.update(static_cast<std::int64_t>(kWrStart) + t, acquired, s.fs);
+        }
+        std::vector<std::size_t> newEdges;
+        for (; edgesHandedOver < edges.size() && edges[edgesHandedOver] < acquired; ++edgesHandedOver) {
+            newEdges.push_back(edges[edgesHandedOver]);
+        }
+        const HostTimeBase host{.startNs = start.startNs.value_or(static_cast<std::int64_t>(kWrStart) + t), .sampleRate = s.fs};
+        const std::size_t  publishEnd = heldBackEnd(static_cast<std::int64_t>(kWrStart) + t, kHoldBack, host, out.published, acquired);
+        const auto         result     = matcher.match(tags, newEdges, {.firstUnpublished = out.published, .publishEnd = publishEnd, .acquiredEnd = acquired}, host);
+        for (const auto& tag : result.tags) {
+            out.tags.emplace_back(tag.index, tag.map.value_or<std::string>(gr::tag::kTriggerName, std::string{}));
+        }
+        out.messages.insert(out.messages.end(), result.messages.begin(), result.messages.end());
+        out.published = publishEnd;
+    }
+    return out;
+}
+
+/// "" when every published event is once at its true index (±1) and UNKNOWN_EVENT only on glitches, else what is wrong
+[[nodiscard]] std::string judge(const Scenario& s, const Outcome& o) {
+    std::vector<std::string> wrong;
+    const auto               near = [](std::size_t a, std::size_t b) { return std::max(a, b) - std::min(a, b) <= 1UZ; };
+    for (const auto& e : s.events) {
+        const std::size_t truth = truthIndexAt(s, e.wrTimeNs);
+        if (truth + 1UZ >= o.published || e.wrTimeNs < s.judgedFromNs) {
+            continue; // held back at the end of the run, or before the judged span
+        }
+        const auto at = o.tags | std::views::filter([&](const auto& tag) { return tag.second == e.name; }) | std::views::keys | std::ranges::to<std::vector>();
+        if (at.size() != 1UZ || !near(at[0], truth)) {
+            wrong.push_back(std::format("{} (true {}) at {}", e.name, truth, at));
+        }
+    }
+    for (const auto& [index, name] : o.tags) {
+        if (name == kUnknownEventName && index >= truthIndexAt(s, s.judgedFromNs) && std::ranges::none_of(s.glitchesNs, [&](std::int64_t g) { return near(truthIndexAt(s, g), index); })) {
+            wrong.push_back(std::format("UNKNOWN_EVENT at {} (an event's edge)", index));
+        }
+    }
+    for (const std::int64_t g : s.glitchesNs) {
+        if (truthIndexAt(s, g) + 1UZ < o.published && std::ranges::none_of(o.tags, [&](const auto& tag) { return tag.second == kUnknownEventName && near(truthIndexAt(s, g), tag.first); })) {
+            wrong.push_back(std::format("glitch at {} not reported as UNKNOWN_EVENT", truthIndexAt(s, g)));
+        }
+    }
+    return wrong.empty() ? std::string{} : std::format("{}", wrong);
+}
+
+[[nodiscard]] std::vector<Event> periodicEvents(std::size_t n, std::int64_t firstNs, std::int64_t periodNs, const std::function<std::int64_t(std::size_t)>& latency) {
+    return std::views::iota(0UZ, n) | std::views::transform([&](std::size_t k) { return Event{.name = std::format("EVT_{}", k), .wrTimeNs = firstNs + static_cast<std::int64_t>(k) * periodNs, .latencyNs = latency(k)}; }) | std::ranges::to<std::vector>();
+}
+
+[[nodiscard]] std::vector<Scenario> scenarios() {
+    const auto             regular = [](std::int64_t latency) { return periodicEvents(45, 50 * kMs, 20 * kMs, [latency](std::size_t) { return latency; }); };
+    constexpr std::int64_t kEvt10  = 50 * kMs + 10 * 20 * kMs;
+    std::vector<Scenario>  all;
+    all.push_back({.title = "control: tags 2 ms late, data 1 ms old, triggered events every 20 ms", .events = regular(2 * kMs)});
+    all.push_back({.title = "tag latency jitters between 1 and 9 ms", .events = periodicEvents(45, 50 * kMs, 20 * kMs, [](std::size_t k) { return (1 + static_cast<std::int64_t>(k * 7 % 9)) * kMs; })});
+    {
+        auto events = regular(2 * kMs);
+        events.push_back({.name = "CLOSE_A", .wrTimeNs = kEvt10 + 7 * kMs, .latencyNs = 6 * kMs});
+        events.push_back({.name = "CLOSE_B", .wrTimeNs = kEvt10 + 10 * kMs, .latencyNs = 3 * kMs});
+        all.push_back({.title = "two triggered events 3 ms apart, delivered together after a 6 ms hiccup", .events = std::move(events)});
+    }
+    {
+        auto events = regular(2 * kMs);
+        for (std::size_t k = 1UZ; k < events.size(); k += 3UZ) {
+            events[k].announcesEdge = false;
+        }
+        all.push_back({.title = "device clock −10 ppm (4824A, measured), every third event without edge", .clockPpm = -10.0, .events = std::move(events)});
+    }
+    all.push_back({.title = "one tag 15 ms late (saftlib hiccup)", .events = periodicEvents(45, 50 * kMs, 20 * kMs, [](std::size_t k) { return k == 10UZ ? 15 * kMs : 2 * kMs; })});
+    all.push_back({.title = "every tag 13 ms late (loaded host or timing source)", .events = regular(13 * kMs)});
+    {
+        auto events = regular(0);
+        for (auto& e : events) { // saftlib delivers 1 ms after the event, the timing source stamps when it next runs (every 25 ms)
+            e.latencyNs = ((e.wrTimeNs + 1 * kMs) / (25 * kMs) + 1) * (25 * kMs) - e.wrTimeNs;
+        }
+        all.push_back({.title = "the timing source runs every 25 ms", .events = std::move(events)});
+    }
+    all.push_back({.title = "the reader falls 60 ms behind for 200 ms, then catches up", .dataLatencyNs = [](std::int64_t t) { return t >= 300 * kMs && t < 500 * kMs ? 60 * kMs : 1 * kMs; }, .events = regular(2 * kMs)});
+    {
+        auto events = regular(2 * kMs);
+        events.push_back({.name = "NO_EDGE", .wrTimeNs = kEvt10 - kMs / 2, .announcesEdge = false, .latencyNs = 4 * kMs});
+        all.push_back({.title = "an event without edge 0.5 ms before a triggered one, delivered 1.5 ms after it", .events = std::move(events)});
+    }
+    {
+        auto events = regular(2 * kMs);
+        events.push_back({.name = "NO_EDGE_LATE", .wrTimeNs = kEvt10 + 5 * kMs, .announcesEdge = false, .latencyNs = 15 * kMs});
+        all.push_back({.title = "an event without edge delivered 15 ms late", .events = std::move(events)});
+    }
+    all.push_back({.title = "a glitch edge 5 ms before a triggered event's edge", .events = regular(2 * kMs), .glitchesNs = {kEvt10 - 5 * kMs}});
+    {
+        auto events = periodicEvents(25, 50 * kMs, 20 * kMs, [](std::size_t) { return 2 * kMs; });
+        events.push_back({.name = "LATER", .wrTimeNs = 2500 * kMs, .announcesEdge = false});
+        all.push_back({.title = "device clock −10 ppm: an event without edge 2 s after the last triggered one", .clockPpm = -10.0, .durationNs = 2600 * kMs, .events = std::move(events)});
+    }
+    // until 400 ms the host time base is 30 ms off, beyond `matcher_timeout`: periodic events pair one period off then, consistently,
+    // so no scheme without an absolute reference can tell; judged once it has converged, when the fit that disagrees with it is dropped
+    all.push_back({.title = "the reader is 30 ms behind from the start, 1 ms from 400 ms on: correct once the host time base converged", .dataLatencyNs = [](std::int64_t t) { return t < 400 * kMs ? 30 * kMs : 1 * kMs; }, .events = regular(2 * kMs), .judgedFromNs = 450 * kMs});
+    // the host time base must follow a device clock slower than the host's: 10 ppm for 20 min is 12 ms, beyond `matcher_timeout`
+    all.push_back({.title = "device clock −10 ppm for 20 minutes, one event per second", .clockPpm = -10.0, .durationNs = 1200'000 * kMs, .events = periodicEvents(1199, 500 * kMs, 1000 * kMs, [](std::size_t) { return 2 * kMs; })});
+    return all;
+}
+
+const boost::ut::suite<"TimingMatcher: time base and hold-back arithmetic"> arithmeticTests = [] {
     using namespace boost::ut;
-    using namespace gr;
-    using namespace gr::test;
-    using namespace fair::picoscope;
-    using fair::picoscope::timingmatcher::TimingMatcher;
 
-    auto generateTimingTag = [](std::string&& event, std::uint64_t time, float offset, bool hwTrigger = true, std::optional<std::uint64_t> localTime = std::nullopt) {
-        return gr::property_map{
-            {gr::tag::kTriggerName, std::move(event)},                                                                                 //
-            {gr::tag::kTriggerTime, time},                                                                                             //
-            {gr::tag::kTriggerOffset, offset},                                                                                         //
-            {gr::tag::kTriggerMetaInfo, gr::property_map{{gr::tag::kLocalTime, localTime.value_or(time)}, {"HW-TRIGGER", hwTrigger}}}, //
-        };
-    };
-    auto generateUnknownTag = [](std::string&& event, std::uint64_t time, float offset, bool hwTrigger = true, std::optional<std::uint64_t> localTime = std::nullopt) {
-        return gr::property_map{
-            {gr::tag::kTriggerName, std::move(event)},                                                                                 //
-            {gr::tag::kTriggerOffset, offset},                                                                                         //
-            {gr::tag::kTriggerMetaInfo, gr::property_map{{gr::tag::kLocalTime, localTime.value_or(time)}, {"HW-TRIGGER", hwTrigger}}}, //
-        };
-    };
-
-    // small helper to print the content of the ranges if there is a mismatch
-    auto expectRangesEquals = [](const auto& r1, const auto& r2, std::source_location location = std::source_location::current()) { expect(std::ranges::equal(r1, r2), location) << [&r1, &r2]() { return std::format("exp: {}\n got: {}", gr::join(r1), gr::join(r2)); }; };
-
-    "simpleMatching"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(triggerSampleIndices.size(), result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        // Keep property_maps alive for the lifetime of the expected Tags
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {200, expectedMaps[2]},
-        };
-
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "identical_timestamps"_test = [&] { // checks correct handling of the case of multiple events on the exact same whiterabbit timestamp
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2A"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2B"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2C"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(5UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        // Compare only indices, not maps (maps point to input tags which must stay alive)
-        std::vector<std::size_t> expectedIndices{100, 150, 150, 150, 200};
-        expect(eq(expectedIndices.size(), result.tags.size()));
-        for (std::size_t i = 0; i < result.tags.size(); ++i) {
-            expect(eq(result.tags[i].index, expectedIndices[i]));
+    "the host time base converts both ways, before sample 0 too"_test = [] {
+        const HostTimeBase host{.startNs = 5'000, .sampleRate = 1e6};
+        for (const auto& [index, ns] : std::array{std::pair{0.0, std::int64_t{5'000}}, std::pair{1000.0, std::int64_t{1'005'000}}, std::pair{-1.0, std::int64_t{4'000}}, std::pair{0.5, std::int64_t{5'500}}}) {
+            expect(eq(host.timeOf(index), ns) && approx(host.indexOf(ns), index, 1e-9)) << std::format("sample {} at {} ns", index, ns);
         }
     };
 
-    "identical_timestamps_no_hw"_test = [&] { // checks correct handling of the case of multiple events on the exact same whiterabbit timestamp where some of the events do not provide hardware pulses and some do
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2A"s, acqTimestamp + 150'000, 0.0f, false),
-            generateTimingTag("EVT_CMD2B"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2C"s, acqTimestamp + 150'000, 0.0f, false),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
+    "the held-back end: the samples older than the hold-back, within the unpublished and acquired ones"_test = [] {
+        const HostTimeBase host{.startNs = 1'000'000'000, .sampleRate = 1e6}; // 1 MS/s: 1000 samples per ms
+        struct Row {
+            std::string_view what;
+            std::int64_t     nowNs;
+            std::size_t      firstUnpublished;
+            std::size_t      acquiredEnd;
+            std::size_t      expected;
         };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(5UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2A"s, acqTimestamp + 150'000, 0.0f, false),
-            generateTimingTag("EVT_CMD2B"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2C"s, acqTimestamp + 150'000, 0.0f, false),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100UZ, expectedMaps[0]},
-            {150UZ, expectedMaps[1]},
-            {150UZ, expectedMaps[2]},
-            {150UZ, expectedMaps[3]},
-            {200UZ, expectedMaps[4]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "differentStartTimes-TimingFirst"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMDA", acqTimestamp - 10'200'000, 0.0f, true),
-            generateTimingTag("EVT_CMDB", acqTimestamp - 10'150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(5UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100UZ, expectedMaps[0]},
-            {150UZ, expectedMaps[1]},
-            {200UZ, expectedMaps[2]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "differentStartTimes-PulsesFirst"_test = [&] {
-        unsigned long                 acqTimestamp = 1000000;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 1'100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 1'150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 1'200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200, 1'100, 1'150, 1'200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        const auto    result = matcher.match(tags, triggerSampleIndices, 1'250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(3UZ, result.processedTags));
-        expect(eq(1'240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 100'000, 0.0f, false),
-            generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 150'000, 0.0f, false),
-            generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 200'000, 0.0f, false),
-            generateTimingTag("EVT_CMD1", acqTimestamp + 1'100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 1'150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 1'200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {200, expectedMaps[2]},
-            {1'100, expectedMaps[3]},
-            {1'150, expectedMaps[4]},
-            {1'200, expectedMaps[5]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "overlappingEvents"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2b", acqTimestamp + 151'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(4UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-        expect(approx(result.tags[2].map.value_or<float>(gr::tag::kTriggerOffset, INFINITY), 0.0f, 1e-10f));
-        expect(result.tags[2].map.insert_or_assign(gr::tag::kTriggerOffset, 0.0f));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2b", acqTimestamp + 151'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {151, expectedMaps[2]},
-            {200, expectedMaps[3]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "multiEvents"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2b", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(4UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2b", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {150, expectedMaps[2]},
-            {200, expectedMaps[3]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "tagWithoutTrigger"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMDA", acqTimestamp + 180'000, 0.0f, false),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(4UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMDA", acqTimestamp + 180'000, 0.0f, false),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {180, expectedMaps[2]},
-            {200, expectedMaps[3]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "tagWithMissingTrigger"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMDA", acqTimestamp + 180'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(4UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMDA", acqTimestamp + 180'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {180, expectedMaps[2]},
-            {200, expectedMaps[3]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "futurePulses"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200, 300, 2'000};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 2'001UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(3UZ, result.processedTags));
-        expect(eq(1991UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-            generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 300'000, 0.0f, false),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {200, expectedMaps[2]},
-            {300, expectedMaps[3]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "differentClocks"_test = [&] {
-        unsigned long                 wrTimestamp  = 23456789;
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", wrTimestamp + 100'000, 0.0f, true, acqTimestamp + 100'000),
-            generateTimingTag("EVT_CMD2", wrTimestamp + 150'000, 0.0f, true, acqTimestamp + 150'000),
-            generateTimingTag("EVT_CMD3", wrTimestamp + 200'000, 0.0f, true, acqTimestamp + 200'000),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(3UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", wrTimestamp + 100'000, 0.0f, true, acqTimestamp + 100'000),
-            generateTimingTag("EVT_CMD2", wrTimestamp + 150'000, 0.0f, true, acqTimestamp + 150'000),
-            generateTimingTag("EVT_CMD3", wrTimestamp + 200'000, 0.0f, true, acqTimestamp + 200'000),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {200, expectedMaps[2]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "futureEvents"_test = [&] {
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-            generateTimingTag("EVT_CMD4", acqTimestamp + 234'000, 0.0f, true),
-            generateTimingTag("EVT_CMD5", acqTimestamp + 253'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(4UZ, result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.0f, true),
-            generateTimingTag("EVT_CMD4", acqTimestamp + 234'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {200, expectedMaps[2]},
-            {234, expectedMaps[3]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "compensateOffset"_test = [&] {
-        constexpr float               kSampleRate            = 1e6f;
-        constexpr float               kSamplePeriod          = 1.0f / kSampleRate;
-        constexpr float               kFractionalSampleShift = 0.3f;
-        unsigned long                 acqTimestamp           = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, -1.0f * kSamplePeriod, true, acqTimestamp + 101'000),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, -20.0f * kSamplePeriod, true, acqTimestamp + 170'000),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, -kFractionalSampleShift * kSamplePeriod, true, acqTimestamp + 200'000),
-        };
-        std::vector<std::size_t> triggerSampleIndices{101, 170, 200};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = kSampleRate};
-        auto          result = matcher.match(tags, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(triggerSampleIndices.size(), result.processedTags));
-        expect(eq(240UZ, result.processedSamples));
-
-        expect(approx(result.tags[0].map.value_or<float>(gr::tag::kTriggerOffset, INFINITY), 0.0f, 1e-9f) || //
-               approx(result.tags[0].map.value_or<float>(gr::tag::kTriggerOffset, INFINITY), kSamplePeriod, 1e-9f));
-
-        expect(result.tags[0].map.insert_or_assign(gr::tag::kTriggerOffset, 0.0f));
-        expect(approx(result.tags[1].map.value_or<float>(gr::tag::kTriggerOffset, INFINITY), 0.0f, 1e-10f));
-        expect(result.tags[1].map.insert_or_assign(gr::tag::kTriggerOffset, 0.0f));
-        constexpr float kExpectedOffsetSeconds = (1.0f - kFractionalSampleShift) * kSamplePeriod;
-        expect(approx(result.tags[2].map.value_or<float>(gr::tag::kTriggerOffset, INFINITY), kExpectedOffsetSeconds, 1e-10f));
-        expect(result.tags[2].map.insert_or_assign(gr::tag::kTriggerOffset, 0.0f));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1", acqTimestamp + 100'000, 0.f, true, acqTimestamp + 101'000),
-            generateTimingTag("EVT_CMD2", acqTimestamp + 150'000, 0.f, true, acqTimestamp + 170'000),
-            generateTimingTag("EVT_CMD3", acqTimestamp + 200'000, 0.f, true, acqTimestamp + 200'000),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {150, expectedMaps[1]},
-            {199, expectedMaps[2]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "emptyInputs"_test = [&] {
-        // Empty inputs: (tags.empty(), triggerSamples.empty()) must not crash and should return {0,0,{}}. This also catches the trigger_index‑1 noted in the header review.
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 150'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200};
-        { // empty timing tag list
-            TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-            auto          result = matcher.match(std::vector<gr::property_map>{}, triggerSampleIndices, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-            expect(eq(result.processedTags, 0UZ));
-            expect(eq(result.processedSamples, 240UZ));
-            std::vector<gr::property_map> expectedMaps{
-                generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 100'000, 0.0f, false),
-                generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 150'000, 0.0f, false),
-                generateUnknownTag("UNKNOWN_EVENT", acqTimestamp + 200'000, 0.0f, false),
-            };
-            std::vector<gr::Tag> expectedTags{
-                {100, expectedMaps[0]},
-                {150, expectedMaps[1]},
-                {200, expectedMaps[2]},
-            };
-            expectRangesEquals(expectedTags, result.tags);
-        }
-        { // empty hw edge list
-            TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-            auto          result = matcher.match(tags, std::vector<std::size_t>{}, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-            expect(eq(result.processedTags, 3UZ));
-            expect(eq(result.processedSamples, 240UZ));
-            expectRangesEquals(std::vector<gr::Tag>{}, result.tags);
-        }
-        { // empty hw edge list
-            TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-            auto          result = matcher.match(std::vector<gr::property_map>{}, std::vector<std::size_t>{}, 250UZ, std::chrono::nanoseconds(acqTimestamp));
-            expect(eq(result.processedTags, 0UZ));
-            expect(eq(result.processedSamples, 240UZ));
-            expectRangesEquals(std::vector<gr::Tag>{}, result.tags);
+        for (const Row& row : {Row{"100 ms in, 40 ms held back", 1'100'000'000, 0UZ, 100'000UZ, 60'000UZ}, Row{"not before the first unpublished sample", 1'100'000'000, 70'000UZ, 100'000UZ, 70'000UZ}, //
+                 Row{"not beyond the acquired samples", 1'100'000'000, 0UZ, 50'000UZ, 50'000UZ}, Row{"a hold-back reaching before sample 0", 1'010'000'000, 0UZ, 10'000UZ, 0UZ}}) {
+            expect(eq(heldBackEnd(row.nowNs, 40'000'000, host, row.firstUnpublished, row.acquiredEnd), row.expected)) << row.what;
         }
     };
 
-    "maxDelayGreaterChunkLength"_test = [&] { // a chunk length of 8 is less than the timout of 10us which corresponds to 10 samples -> if there is nothing matched, nothing will be consumed/published
-        unsigned long acqTimestamp = 123456789;
-        {
-            std::vector<gr::property_map> tags{
-                generateTimingTag("EVT_CMD1"s, acqTimestamp + 1'000, 0.0f, true),
-                generateTimingTag("EVT_CMD3"s, acqTimestamp + 4'000, 0.0f, true),
-            };
-            std::vector<std::size_t> triggerSampleIndices{1, 4};
-
-            TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-            auto          result = matcher.match(tags, triggerSampleIndices, 8UZ, std::chrono::nanoseconds(acqTimestamp));
-
-            expect(eq(2UZ, result.processedTags));
-            expect(eq(4UZ, result.processedSamples)); // processed up to the last matching tag
-
-            std::vector<gr::property_map> expectedMaps{
-                generateTimingTag("EVT_CMD1"s, acqTimestamp + 1'000, 0.0f, true),
-                generateTimingTag("EVT_CMD3"s, acqTimestamp + 4'000, 0.0f, true),
-            };
-            std::vector<gr::Tag> expectedTags{
-                {1, expectedMaps[0]},
-                {4, expectedMaps[1]},
-            };
-            expectRangesEquals(expectedTags, result.tags);
-        }
-        {
-            TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-            auto          result = matcher.match(std::vector<property_map>{}, std::vector<std::size_t>{}, 8UZ, std::chrono::nanoseconds(acqTimestamp));
-
-            expect(eq(0UZ, result.processedTags));
-            expect(eq(0UZ, result.processedSamples));
-            expectRangesEquals(std::vector<gr::Tag>{}, result.tags);
-        }
+    "a new time base discards what is pending and placed but unpublished, and reports their number"_test = [] {
+        const HostTimeBase host{.startNs = static_cast<std::int64_t>(kWrStart), .sampleRate = 1e6};
+        TimingMatcher      matcher{.timeout = 10ms};
+        const auto         first = matcher.match(std::vector{timingTag("E0", kWrStart + 20 * kMs, true), timingTag("SOFT", kWrStart + 40 * kMs, false)}, std::vector<std::size_t>{20'001}, {.publishEnd = 0UZ, .acquiredEnd = 40'000UZ}, host); // nothing published yet
+        expect(first.tags.empty());
+        expect(eq(matcher.reset(), 2UZ)) << "E0 placed on its edge, SOFT pending: both unpublished";
+        expect(matcher.match({}, {}, {.publishEnd = 100'000UZ, .acquiredEnd = 100'000UZ}, host).tags.empty()) << "nothing of the old time base is published";
     };
+};
 
-    "neighbour_tags"_test = [&] { // triggerSampleIndices = {100,101,102} with 3 tags
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 101'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 102'000, 0.0f, true),
+const boost::ut::suite<"TimingMatcher: scenarios driven as the streaming block does"> scenarioTests = [] {
+    using namespace boost::ut;
+    for (const Scenario& s : scenarios()) {
+        boost::ut::test(s.title) = [s] {
+            const Outcome     outcome = runAsTheBlock(s);
+            const std::string wrong   = judge(s, outcome);
+            expect(wrong.empty()) << std::format("{}\n   messages: {}", wrong, outcome.messages | std::views::take(4));
         };
-        std::vector<std::size_t> triggerSampleIndices{100, 101, 102};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = 1e6f};
-        auto          result = matcher.match(tags, triggerSampleIndices, 150UZ, std::chrono::nanoseconds(acqTimestamp));
-
-        expect(eq(triggerSampleIndices.size(), result.processedTags));
-        expect(eq(140UZ, result.processedSamples));
-
-        std::vector<gr::property_map> expectedMaps{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 101'000, 0.0f, true),
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 102'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> expectedTags{
-            {100, expectedMaps[0]},
-            {101, expectedMaps[1]},
-            {102, expectedMaps[2]},
-        };
-        expectRangesEquals(expectedTags, result.tags);
-    };
-
-    "statePropagation"_test = [&] { // Multiple consecutive calls to the same instance to verify lastMatchedTag state propagates correctly between chunks.
-        float                         sampleRate   = 1e6f;
-        float                         Ts           = 1e9f / sampleRate;
-        unsigned long                 acqTimestamp = 123456789;
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 150'000, 0.0f, true),
-            // split (but the next hw edge is already in the data)
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-            generateTimingTag("EVT_CMD4"s, acqTimestamp + 250'000, 0.0f, true),
-            generateTimingTag("EVT_CMD5"s, acqTimestamp + 300'000, 0.0f, true),
-            // split (but the edge for the last event has not yet arrived)
-            generateTimingTag("EVT_CMD6"s, acqTimestamp + 350'000, 0.0f, true),
-        };
-        std::vector<std::size_t> triggerSampleIndices{100, 150, 200, /*split*/ 250, /*split*/ 300, 350};
-
-        TimingMatcher matcher{.timeout = 10us, .sampleRate = sampleRate};
-
-        // chunk 1
-        std::vector<gr::property_map> chunk1Maps{
-            generateTimingTag("EVT_CMD1"s, acqTimestamp + 100'000, 0.0f, true),
-            generateTimingTag("EVT_CMD2"s, acqTimestamp + 150'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> chunk1Expected{
-            {100, chunk1Maps[0]},
-            {150, chunk1Maps[1]},
-        };
-
-        auto result = matcher.match(std::span(tags).subspan(0, 2), std::span(triggerSampleIndices).subspan(0, 3), 201UZ, std::chrono::nanoseconds(acqTimestamp));
-        expect(eq(2UZ, result.processedTags));
-        expect(eq(191UZ, result.processedSamples));
-        expectRangesEquals(chunk1Expected, result.tags);
-
-        // chunk 2
-        std::vector<gr::property_map> chunk2Maps{
-            generateTimingTag("EVT_CMD3"s, acqTimestamp + 200'000, 0.0f, true),
-            generateTimingTag("EVT_CMD4"s, acqTimestamp + 250'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> chunk2Expected{
-            {9, chunk2Maps[0]},
-            {59, chunk2Maps[1]},
-        };
-
-        auto triggerSampleIndices2 = std::span(triggerSampleIndices).subspan(2, 2) | std::views::transform([&](std::size_t idx) { return idx - result.processedSamples; }) | std::ranges::to<std::vector>();
-        auto result2               = matcher.match(std::span(tags).subspan(2, 3), triggerSampleIndices2, 115UZ, std::chrono::nanoseconds(acqTimestamp + static_cast<std::size_t>(191.f * Ts)));
-        expect(eq(2UZ, result2.processedTags));
-        expect(eq(105UZ, result2.processedSamples));
-        expectRangesEquals(chunk2Expected, result2.tags);
-
-        // chunk 3
-        std::vector<gr::property_map> chunk3Maps{
-            generateTimingTag("EVT_CMD5"s, acqTimestamp + 300'000, 0.0f, true),
-            generateTimingTag("EVT_CMD6"s, acqTimestamp + 350'000, 0.0f, true),
-        };
-        std::vector<gr::Tag> chunk3Expected{
-            {4, chunk3Maps[0]},
-            {54, chunk3Maps[1]},
-        };
-
-        matcher                    = TimingMatcher{.timeout = 10us, .sampleRate = sampleRate};
-        auto triggerSampleIndices3 = std::span(triggerSampleIndices).subspan(4, 2) | std::views::transform([&](std::size_t idx) { return idx - result.processedSamples - result2.processedSamples; }) | std::ranges::to<std::vector>();
-        auto result3               = matcher.match(std::span(tags).subspan(4, 2), triggerSampleIndices3, 104UZ, std::chrono::nanoseconds(acqTimestamp + static_cast<std::size_t>((191.f + 105.f) * Ts)));
-        expect(eq(2UZ, result3.processedTags));
-        expect(eq(94UZ, result3.processedSamples));
-        expectRangesEquals(chunk3Expected, result3.tags);
-    };
-
-    "unorderedIndices1"_test = [&] {
-        using namespace std::chrono_literals;
-
-        const unsigned long acq0 = 1'000'000'000UL;
-        TimingMatcher       matcher{.timeout = 10ms, .sampleRate = 1000.}; // 1 sample = 1 ms
-
-        {
-            std::vector<gr::property_map> primeTags{
-                generateTimingTag("EVT_PRIME"s, acq0 + 10'000'000, 0.0f, true, acq0 + 10'000'000),
-            };
-            std::vector<std::size_t> primeFlanks{10};
-            auto                     prime = matcher.match(primeTags, primeFlanks, 20UZ, std::chrono::nanoseconds(acq0));
-            expect(eq(1UZ, prime.processedTags));
-        }
-
-        const unsigned long acq1         = acq0 + 10'000'000;
-        const unsigned long localAcqTime = acq1 + 40'000'000;
-
-        std::vector<gr::property_map> tags{
-            generateTimingTag("CMD_BP_START"s, acq1 + 20'000'000, 0.0f, true, acq1 + 20'000'000), // becomes outdated vs localAcqTime (20+10 < 40)
-            generateTimingTag("EVT_MB_TRIGGER"s, acq1 + 30'000'000, 0.0f, false, acq1 + 40'000'000),
-            generateTimingTag("CMD_BP_START"s, acq1 + 50'000'000, 0.0f, true, acq1 + 60'000'000),
-        };
-        std::vector<std::size_t> triggerSampleIndices{20, 40, 50};
-
-        auto result = matcher.match(tags, triggerSampleIndices, 100UZ, std::chrono::nanoseconds(localAcqTime));
-
-        // out-of-order index 20 is dropped.
-        expect(eq(3UZ, result.processedTags));
-        expect(eq(90UZ, result.processedSamples));
-
-        expect(eq(3UZ, result.tags.size()));
-        expect(eq(30UZ, result.tags[0].index));
-        expect(eq(40UZ, result.tags[1].index));
-        expect(eq(50UZ, result.tags[2].index));
-        expect(std::ranges::any_of(result.messages, [](const auto& m) { return m.contains("Dropping unordered tag"); }));
-    };
-
-    "unorderedIndices2"_test = [&] {
-        using namespace std::chrono_literals;
-
-        TimingMatcher       matcher{.timeout = 10ms, .sampleRate = 1e3f}; // 1 sample = 1 ms
-        const unsigned long acq = 1'000'000'000UL;
-
-        // WR times differ by 70 ms so first tag realigns to index 40 when second matches at 110.
-        std::vector<gr::property_map> tags{
-            generateTimingTag("EVT_MB_TRIGGER"s, acq + 130'000'000ULL, 0.0f, false, acq + 80'000'000ULL), // non-HW
-            generateTimingTag("CMD_BP_START"s, acq + 200'000'000ULL, 0.0f, true, acq + 100'000'000ULL),   // HW
-        };
-
-        std::vector<std::size_t> triggerSampleIndices{40, 60, 70, 110};
-        auto                     result = matcher.match(tags, triggerSampleIndices, 150UZ, std::chrono::nanoseconds(acq));
-
-        // realigned out-of-order index 40 is dropped.
-        expect(eq(2UZ, result.processedTags));
-        expect(eq(140UZ, result.processedSamples));
-        expect(eq(4UZ, result.tags.size()));
-        expect(eq(40UZ, result.tags[0].index));
-        expect(eq(60UZ, result.tags[1].index));
-        expect(eq(70UZ, result.tags[2].index));
-        expect(eq(110UZ, result.tags[3].index));
-        expect(std::ranges::any_of(result.messages, [](const auto& m) { return m.contains("Dropping unordered tag"); }));
-    };
+    }
 };
 } // namespace fair::picoscope::test
 
-int main() { /* tests are statically executed */ }
+int main() { return boost::ut::cfg<>.run({.report_errors = true}) ? 1 : 0; }

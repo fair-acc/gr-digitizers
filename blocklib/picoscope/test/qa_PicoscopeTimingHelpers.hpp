@@ -180,10 +180,9 @@ void testStreamingWithTiming(const float kSampleRate = 1000.f, const std::chrono
     expect(_toScheduler.connect(sched.msgIn).has_value()) << fatal;
     std::this_thread::sleep_for(kDuration);
     gr::emit<gr::message::Command::Set>(_toScheduler, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
-    std::this_thread::sleep_for(10ms); // wait for the scheduler to actually stop processing -> otherwise process work will be called when the scheduler and graph have already been destroyed
+    expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == gr::lifecycle::State::STOPPED; })) << fatal; // the stop request is a message: the sinks are read once the scheduler stopped
 
     const auto measuredRate = static_cast<double>(sinkA._nSamplesProduced) / duration<double>(kDuration).count();
-    std::println("Produced in worker: {}", ps._nSamplesPublished);
     std::println("Configured rate: {}, Measured rate: {} ({:.2f}%), Duration: {} ms", kSampleRate, static_cast<std::size_t>(measuredRate), measuredRate / static_cast<double>(kSampleRate) * 100., duration_cast<milliseconds>(kDuration).count());
     std::println("Total: {}", sinkA._nSamplesProduced);
     // verify that all ports got the same number of samples
@@ -368,8 +367,8 @@ void testTriggeredAcquisitionWithTiming(const float kSampleRate = 1e5f, const st
     std::this_thread::sleep_for(kDuration);
     std::print("stopping scheduler");
     gr::emit<gr::message::Command::Set>(_toScheduler, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
-    std::this_thread::sleep_for(10ms); // wait for the scheduler to actually stop processing -> otherwise process work will be called when the scheduler and graph have already been destroyed
-    std::println(" and assume it is finished after 10ms");
+    expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == gr::lifecycle::State::STOPPED; })) << fatal; // the stop request is a message: the sinks are read once the scheduler stopped
+    std::println(", stopped");
 
     expect(eq(sinkA._nSamplesProduced, 2UZ));
     if (sinkA._nSamplesProduced > 0) {

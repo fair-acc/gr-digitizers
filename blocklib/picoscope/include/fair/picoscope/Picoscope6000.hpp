@@ -3,43 +3,32 @@
 
 #include <array>
 #include <fair/picoscope/PicoscopeAPI.hpp>
+#include <span>
 
 #include <ps6000Api.h>
 
 namespace fair::picoscope {
 
 // These structures are not available for 6000 API. We implement them for consistency.
-typedef struct tPS6000Condition {
-    PS6000_CHANNEL       source;
-    PS6000_TRIGGER_STATE condition;
-} PS6000_CONDITION;
-typedef enum enPS6000ConditionsInfo { PS6000_CLEAR = 0x00000001, PS6000_ADD = 0x00000002 } PS6000_CONDITIONS_INFO;
-typedef enum enPS6000DeviceResolution { PS6000A_DR_8BIT } PS6000_DEVICE_RESOLUTION;
-
 struct Picoscope6000 {
     static constexpr std::size_t kNDigitalChannels = 0UZ;
     static constexpr std::size_t kNAnalogChannels  = PS6000_MAX_CHANNELS;
 
     using ChannelType            = PS6000_CHANNEL;
-    using ConditionType          = PS6000_CONDITION;
     using CouplingType           = PS6000_COUPLING;
     using RangeType              = PS6000_RANGE;
-    using ChannelRangeType       = RangeType;
     using ThresholdDirectionType = PS6000_THRESHOLD_DIRECTION;
-    using TriggerStateType       = PS6000_TRIGGER_STATE;
-    using ConditionsInfoType     = PS6000_CONDITIONS_INFO;
     using TimeUnitsType          = PS6000_TIME_UNITS;
     using StreamingReadyType     = ps6000StreamingReady;
     using BlockReadyType         = ps6000BlockReady;
     using RatioModeType          = PS6000_RATIO_MODE;
-    using DeviceResolutionType   = PS6000_DEVICE_RESOLUTION;
     using NSamplesType           = std::uint32_t;
 
     std::int16_t _handle;
 
     static constexpr RatioModeType kRatioNone{PS6000_RATIO_MODE_NONE};
 
-    static constexpr std::array<std::pair<ChannelName, ChannelType>, 8> kOutputs{{
+    static constexpr std::array<std::pair<ChannelName, ChannelType>, 6> kOutputs{{
         {ChannelName::A, PS6000_CHANNEL_A},
         {ChannelName::B, PS6000_CHANNEL_B},
         {ChannelName::C, PS6000_CHANNEL_C},
@@ -75,45 +64,11 @@ struct Picoscope6000 {
         return PS6000_MAX_TIME_UNITS;
     }
 
-    [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) {
-        // https://www.picotech.com/download/manuals/picoscope-6000-series-programmers-guide.pdf, page 24
-        // For PicoScope 6000 Series:
-        // -------------------------------------------------------------------------------------------------
-        // | Timebase (n) | Sampling Interval (tS)          | Sampling Frequency (fS)                      |
-        // |-------------:|---------------------------------|----------------------------------------------|
-        // |           0  | 2^0 / 5 GHz = 200 ps            | 5 GHz                                        |
-        // |           1  | 2^1 / 5 GHz = 400 ps            | 2.5 GHz                                      |
-        // |           2  | 2^2 / 5 GHz = 800 ps            | 1.25 GHz                                     |
-        // |           3  | 2^3 / 5 GHz = 1.6 ns            | 625 MHz                                      |
-        // |           4  | 2^4 / 5 GHz = 3.2 ns            | 312.5 MHz                                    |
-        // |-------------:|---------------------------------|----------------------------------------------|
-        // | For timebase ≥ 5: tS = (n - 4) / 156.25e6      | fS = 156.25e6 / (n - 4)                      |
-        // |           5  | (5 - 4) / 156.25e6 = 6.4 ns     | ~156.25e6                                    |
-        // |   2^32 - 1   | (2^32 - 1 - 4)/156.25e6 ~ 6.87s | ~0.15 Hz                                     |
-        // -------------------------------------------------------------------------------------------------
-        //
-        // Notes:
-        // 1. The maximum possible sampling rate may depend on the number of enabled channels and on the sampling mode: please refer to the data sheet for details.
-        // 2. In streaming mode, the speed of the USB port may affect the rate of data transfer.
-        //
+    // picoscope-6000-series-programmers-guide.pdf, p. 24: tS = 2^n / 5 GHz for n < 5, (n - 4) / 156.25 MHz from n = 5
+    static constexpr detail::TimebaseLayout kTimebaseLayout{.fastClockHz = 5e9, .firstTimebase = 0U, .firstLinearTimebase = 5U, .linearClockHz = 156.25e6, .linearOffset = 4};
+    static constexpr float                  kMaxSampleRate = detail::fastestSampleRate(kTimebaseLayout); // the block's `sample_rate` limit
 
-        // If out of range (<= 0 or > 5 GHz), default to maximum sampling (timebase=0).
-        if (desiredFreq <= 0.f || desiredFreq >= 5.0e9f) {
-            return TimebaseResult{0, 5.0e9f}; // timebase = 0 → 200 ps → 5 GHz
-        } else if (desiredFreq >= 2.5e9f) {
-            return TimebaseResult{1, 2.5e9f}; // timebase = 1 → 400 ps → 2.5 GHz
-        } else if (desiredFreq >= 1.25e9f) {
-            return TimebaseResult{2, 1.25e9f}; // timebase = 2 → 800 ps → 1.25 GHz
-        } else if (desiredFreq >= 625.0e6f) {
-            return TimebaseResult{3, 625.0e6f}; // timebase = 3 → 1.6 ns → 625 MHz
-        } else if (desiredFreq >= 312.5e6f) {
-            return TimebaseResult{4, 312.5e6f}; // timebase = 4 → 3.2 ns → 312.5 MHz
-        } else {
-            const auto  timebase   = static_cast<std::uint32_t>((156.25e6f / desiredFreq) + 4.0f); // n  = (156.25e6 / desiredFreq) + 4
-            const float actualFreq = 156.25e6f / (static_cast<float>(timebase) - 4.0f);
-            return TimebaseResult{timebase, actualFreq};
-        }
-    }
+    [[nodiscard]] static constexpr std::expected<TimebaseResult, Error> convertSampleRateToTimebase(const float desiredFreq) { return detail::nearestTimebase(kTimebaseLayout, desiredFreq); }
 
     static constexpr std::expected<CouplingType, Error> convertToCoupling(Coupling coupling) {
         if (coupling == Coupling::AC) {
@@ -173,8 +128,6 @@ struct Picoscope6000 {
 
     PICO_STATUS openUnitProgress(std::int16_t* progressPercent, std::int16_t* complete) { return ps6000OpenUnitProgress(&_handle, progressPercent, complete); }
 
-    [[nodiscard]] bool isOpened() const { return _handle > 0; }
-
     [[nodiscard]] PICO_STATUS closeUnit() const { return ps6000CloseUnit(_handle); }
 
     static PICO_STATUS changePowerSource(PICO_STATUS) { return PICO_NOT_SUPPORTED_BY_THIS_DEVICE; }
@@ -198,52 +151,39 @@ struct Picoscope6000 {
 
     PICO_STATUS getNoOfProcessedCaptures(uint32_t* nProcessedCaptures) const { return ps6000GetNoOfProcessedCaptures(_handle, nProcessedCaptures); }
 
-    [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, ChannelRangeType range, float analogOffset) const { return ps6000SetChannel(_handle, channel, enabled, type, range, analogOffset, PS6000_BW_FULL); }
-
-    static int maxChannel() { return PS6000_MAX_CHANNELS; }
-
-    static int extTriggerMaxValue() { return 32767; }  // TODO: taken from 3000a
-    static int extTriggerMinValue() { return -32767; } // TODO: taken from 3000a
-
-    static float extTriggerMaxValueVoltage() { return 5.f; }
-    static float extTriggerMinValueVoltage() { return -5.f; }
-
-    static CouplingType analogCoupling() { return PS6000_AC; }
-
-    static TriggerStateType conditionDontCare() { return PS6000_CONDITION_DONT_CARE; }
-
-    static ConditionsInfoType conditionsInfoClear() { return PS6000_CLEAR; }
-    static ConditionsInfoType conditionsInfoAdd() { return PS6000_ADD; }
+    [[nodiscard]] PICO_STATUS setChannel(ChannelType channel, int16_t enabled, CouplingType type, RangeType range, float analogOffset) const { return ps6000SetChannel(_handle, channel, enabled, type, range, analogOffset, PS6000_BW_FULL); }
 
     [[nodiscard]] PICO_STATUS setSimpleTrigger(int16_t enable, ChannelType source, int16_t threshold, ThresholdDirectionType direction, uint32_t delay, int16_t autoTriggerMs) const { return ps6000SetSimpleTrigger(_handle, enable, source, threshold, direction, delay, autoTriggerMs); }
 
-    static PS6000_TRIGGER_CONDITIONS convertToTriggerConditions(const ConditionType* conditions, int16_t nConditions) {
-        PS6000_TRIGGER_CONDITIONS result{};
-        for (int16_t i = 0; i < nConditions; ++i) {
-            const ConditionType& cond = conditions[i];
-            if (cond.source == PS6000_CHANNEL_A) {
-                result.channelA = cond.condition;
-            } else if (cond.source == PS6000_CHANNEL_B) {
-                result.channelB = cond.condition;
-            } else if (cond.source == PS6000_CHANNEL_C) {
-                result.channelC = cond.condition;
-            } else if (cond.source == PS6000_CHANNEL_D) {
-                result.channelD = cond.condition;
-            } else if (cond.source == PS6000_EXTERNAL) {
-                result.external = cond.condition;
-            } else if (cond.source == PS6000_TRIGGER_AUX) {
-                result.aux = cond.condition;
-            }
-        }
-        return result;
-    }
-
-    PICO_STATUS setTriggerChannelConditions(const ConditionType* conditions, int16_t nConditions, ConditionsInfoType) const {
-        PS6000_TRIGGER_CONDITIONS ps6000Conditions = convertToTriggerConditions(conditions, nConditions);
-        return ps6000SetTriggerChannelConditions(_handle, &ps6000Conditions, 1);
-    }
-
     [[nodiscard]] PICO_STATUS driverStop() const { return ps6000Stop(_handle); }
+
+    [[nodiscard]] PICO_STATUS setSigGenBuiltIn(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, SignalType type, double frequency, uint32_t shots, SigGenTrigger trigger) const {
+        const auto waveType = detail::toWaveType(kWaveTypes, type);
+        if (!waveType) {
+            return PICO_INVALID_PARAMETER;
+        }
+        return ps6000SetSigGenBuiltInV2(_handle, offsetMicroVolts, pkToPkMicroVolts, static_cast<int16_t>(*waveType), frequency, frequency, 0., 0., PS6000_UP, PS6000_ES_OFF, shots, 0U, PS6000_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS6000_SIGGEN_SOFT_TRIG : PS6000_SIGGEN_NONE, 0);
+    }
+
+    [[nodiscard]] PICO_STATUS setSigGenArbitrary(int32_t offsetMicroVolts, uint32_t pkToPkMicroVolts, uint32_t deltaPhase, std::span<int16_t> waveform, uint32_t shots, SigGenTrigger trigger) const { return ps6000SetSigGenArbitrary(_handle, offsetMicroVolts, pkToPkMicroVolts, deltaPhase, deltaPhase, 0U, 0U, waveform.data(), static_cast<int32_t>(waveform.size()), PS6000_UP, PS6000_ES_OFF, PS6000_SINGLE, shots, 0U, PS6000_SIGGEN_RISING, trigger == SigGenTrigger::Software ? PS6000_SIGGEN_SOFT_TRIG : PS6000_SIGGEN_NONE, 0); }
+
+    [[nodiscard]] PICO_STATUS sigGenFrequencyToPhase(double frequency, uint32_t bufferLength, uint32_t* phase) const { return ps6000SigGenFrequencyToPhase(_handle, frequency, PS6000_SINGLE, bufferLength, phase); }
+
+    [[nodiscard]] PICO_STATUS sigGenArbitraryMinMaxValues(int16_t* minValue, int16_t* maxValue, uint32_t* minLength, uint32_t* maxLength) const { return ps6000SigGenArbitraryMinMaxValues(_handle, minValue, maxValue, minLength, maxLength); }
+
+    [[nodiscard]] PICO_STATUS sigGenSoftwareControl(int16_t state) const { return ps6000SigGenSoftwareControl(_handle, state); }
+
+    static constexpr std::array<std::pair<SignalType, PS6000_WAVE_TYPE>, 9> kWaveTypes{{
+        {SignalType::Sine, PS6000_SINE},
+        {SignalType::Square, PS6000_SQUARE},
+        {SignalType::Triangle, PS6000_TRIANGLE},
+        {SignalType::RampUp, PS6000_RAMP_UP},
+        {SignalType::RampDown, PS6000_RAMP_DOWN},
+        {SignalType::Sinc, PS6000_SINC},
+        {SignalType::Gaussian, PS6000_GAUSSIAN},
+        {SignalType::HalfSine, PS6000_HALF_SINE},
+        {SignalType::DcVoltage, PS6000_DC_VOLTAGE},
+    }};
 
     PICO_STATUS runBlock(int32_t noOfPreTriggerSamples, int32_t noOfPostTriggerSamples, uint32_t timebase, int32_t* timeIndisposed, uint32_t segmentIndex, BlockReadyType ready, void* param) const { //
         return ps6000RunBlock(_handle, static_cast<uint32_t>(noOfPreTriggerSamples), static_cast<uint32_t>(noOfPostTriggerSamples), timebase, /* oversample, not used*/ 0, timeIndisposed, segmentIndex, ready, param);
@@ -255,9 +195,9 @@ struct Picoscope6000 {
 
     PICO_STATUS getStreamingLatestValues(StreamingReadyType ready, void* param) const { return ps6000GetStreamingLatestValues(_handle, ready, param); }
 
-    PICO_STATUS getValues(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t segmentIndex, int16_t* overflow) const { return ps6000GetValues(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, segmentIndex, overflow); }
-
     PICO_STATUS getValuesBulk(uint32_t* noOfSamples, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, int16_t* overflow) const { return ps6000GetValuesBulk(_handle, noOfSamples, fromSegmentIndex, toSegmentIndex, downSampleRatio, downSampleRatioMode, overflow); }
+    /// samples from the first capture's trigger to each capture's of segments `from` … `to` (the driver's `timeStampCounter`)
+    PICO_STATUS captureTimestamps(uint32_t fromSegmentIndex, uint32_t toSegmentIndex, std::span<std::uint64_t> samples) const { return detail::captureTimestamps(ps6000GetTriggerInfoBulk, _handle, fromSegmentIndex, toSegmentIndex, samples); }
 
     PICO_STATUS getValuesOverlappedBulk(uint32_t startIndex, uint32_t* noOfSamples, uint32_t downSampleRatio, RatioModeType downSampleRatioMode, uint32_t fromSegmentIndex, uint32_t toSegmentIndex, int16_t* overflow) const { return ps6000GetValuesOverlappedBulk(_handle, startIndex, noOfSamples, downSampleRatio, downSampleRatioMode, fromSegmentIndex, toSegmentIndex, overflow); }
 
@@ -266,8 +206,6 @@ struct Picoscope6000 {
     PICO_STATUS getValuesTriggerTimeOffsetBulk64(int64_t* times, TimeUnitsType* timeUnits, uint32_t fromSegmentIndex, uint32_t toSegmentIndex) const { return ps6000GetValuesTriggerTimeOffsetBulk64(_handle, times, timeUnits, fromSegmentIndex, toSegmentIndex); }
 
     PICO_STATUS getUnitInfo(int8_t* string, int16_t stringLength, int16_t* requiredSize, PICO_INFO info) const { return ps6000GetUnitInfo(_handle, string, stringLength, requiredSize, info); }
-
-    static PICO_STATUS getDeviceResolution(DeviceResolutionType*) { return PICO_NOT_SUPPORTED_BY_THIS_DEVICE; }
 
     static PICO_STATUS enumerateUnits(int16_t* count, int8_t* serials, int16_t* serialsSize) { return ps6000EnumerateUnits(count, serials, serialsSize); };
 };

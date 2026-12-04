@@ -1,5 +1,8 @@
 #ifndef GR_DIGITIZERS_TIMING_HPP
 #define GR_DIGITIZERS_TIMING_HPP
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <string_view>
 // gr
 #include <gnuradio-4.0/CircularBuffer.hpp>
@@ -88,7 +91,7 @@ public:
      * described in https://github.com/fair-acc/opencmw-cpp/blob/main/assets/F-CS-SIS-en-B_0006_FAIR_Service_Middle_Ware_V1_0.pdf
      *
      * The additional fields `executed` and `flags` do not correspond to fields in the timing message but are used to
-     * store local meta-information on whether the event was processed in time.
+     * store local meta-information on whether the event was processed in time; `localTime` is the host time it reached this process at.
      */
     struct alignas(64) Event {
         // eventid - 64
@@ -108,10 +111,11 @@ public:
         uint32_t bpcid{}; // 22
         uint64_t bpcts{}; // 42
         // timing system
-        uint64_t time     = 0;
-        uint64_t executed = 0;
-        uint16_t flags    = 0x0;
-        bool     isIo     = false;
+        uint64_t time      = 0;
+        uint64_t executed  = 0;
+        uint64_t localTime = 0; // [ns since the epoch, host system_clock]
+        uint16_t flags     = 0x0;
+        bool     isIo      = false;
 
         Event(const Event&)            = default;
         Event(Event&&)                 = default;
@@ -207,6 +211,7 @@ public:
     };
 
     gr::CircularBuffer<Event, 8192>                         snooped{8192};
+    std::atomic<std::size_t>                                nDroppedEvents{0UZ}; // not written to `snooped`: it was full
     std::vector<std::tuple<uint, std::string, std::string>> outputs;
     std::map<uint64_t, Trigger>                             triggers;
     std::vector<Timing::Event>                              events = {};
@@ -271,10 +276,7 @@ public:
         condition->setAcceptEarly(true);
         condition->setAcceptConflict(true);
         condition->setAcceptDelayed(true);
-        condition->SigAction.connect([this](uint64_t id, uint64_t param, const saftlib::Time& deadline, const saftlib::Time& executed, uint16_t flags) {
-            auto data = this->snoop_writer.reserve<gr::SpanReleasePolicy::ProcessAll>(1);
-            data[0]   = Timing::Event{deadline.getTAI(), id, param, flags, executed.getTAI()};
-        });
+        condition->SigAction.connect([this](uint64_t id, uint64_t param, const saftlib::Time& deadline, const saftlib::Time& executed, uint16_t flags) { snoop(Timing::Event{deadline.getTAI(), id, param, flags, executed.getTAI()}); });
         condition->setActive(true);
         // Digital IO ports
         if (!ioCondition && snoopIO) {
@@ -287,10 +289,7 @@ public:
                 input->setEventEnable(true);
             }
             ioCondition = saftlib::SoftwareCondition_Proxy::create(sink->NewCondition(true, ECA_EVENT_ID_LATCH, ECA_EVENT_MASK_LATCH, 10000), saftSigGroup);
-            ioCondition->SigAction.connect([this](uint64_t id, uint64_t param, const saftlib::Time& deadline, const saftlib::Time& executed, uint16_t flags) {
-                auto data = this->snoop_writer.reserve<gr::SpanReleasePolicy::ProcessAll>(1);
-                data[0]   = Timing::Event{deadline.getTAI(), id, param, flags, executed.getTAI(), true};
-            });
+            ioCondition->SigAction.connect([this](uint64_t id, uint64_t param, const saftlib::Time& deadline, const saftlib::Time& executed, uint16_t flags) { snoop(Timing::Event{deadline.getTAI(), id, param, flags, executed.getTAI(), true}); });
         }
     }
 
@@ -382,16 +381,31 @@ public:
         }
     }
 
+    /// `event`, stamped with the host time it reached the process at, into `snooped`; if that is full, it is counted in
+    /// `nDroppedEvents` instead: the receiver's callback never blocks on a reader that stopped
+    void snoop(const Event& event) {
+        const std::uint64_t localTime = hostTimeNow();
+        auto                data      = snoop_writer.tryReserve<gr::SpanReleasePolicy::ProcessAll>(1UZ);
+        if (data.empty()) {
+            nDroppedEvents.fetch_add(1UZ, std::memory_order_relaxed);
+            return;
+        }
+        data[0]           = event;
+        data[0].localTime = localTime;
+    }
+
     void injectEvent(const Event& ev, uint64_t time_offset) {
         if (simulate && ((ev.id() & snoopMask) == (snoopID & snoopMask))) {
-            auto buffer = this->snoop_writer.reserve<gr::SpanReleasePolicy::ProcessAll>(1);
-            buffer[0]   = ev;
-            buffer[0].time += time_offset;
-            buffer[0].executed = buffer[0].time;
+            Event event = ev;
+            event.time += time_offset;
+            event.executed = event.time;
+            snoop(event);
         } else if (!simulate) {
             receiver->InjectEvent(ev.id(), ev.param(), saftlib::makeTimeTAI(ev.time + time_offset));
         }
     }
+
+    [[nodiscard]] static std::uint64_t hostTimeNow() { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count()); }
 
     unsigned long currentTimeTAI() {
         if (simulate) {

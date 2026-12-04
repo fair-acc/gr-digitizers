@@ -1,11 +1,17 @@
 #ifndef GR_DIGITIZERS_PROCESSHELPER_HPP
 #define GR_DIGITIZERS_PROCESSHELPER_HPP
+#include <arpa/inet.h>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
+#include <netinet/in.h>
 #include <signal.h>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -43,5 +49,26 @@ public:
 private:
     pid_t _pid = -1;
 };
+
+/// `true` once a server accepts TCP connections on `port` of localhost, `false` after `timeout` (a JVM takes seconds to start under load)
+[[nodiscard]] inline bool awaitTcpPort(std::uint16_t port, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    do {
+        sockaddr_in address{};
+        address.sin_family      = AF_INET;
+        address.sin_port        = htons(port);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const int  fd           = socket(AF_INET, SOCK_STREAM, 0);
+        const bool accepted     = fd >= 0 && connect(fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0;
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (accepted) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
 
 #endif // GR_DIGITIZERS_PROCESSHELPER_HPP

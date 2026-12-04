@@ -4,11 +4,19 @@
 #include <gnuradio-4.0/basic/ClockSource.hpp>
 #include <gnuradio-4.0/testing/TagMonitors.hpp>
 
+#include "PicoscopeTestHelper.hpp"
+
 #include <fair/picoscope/Picoscope.hpp>
 #include <fair/picoscope/Picoscope3000a.hpp>
 #include <fair/picoscope/Picoscope4000a.hpp>
 #include <fair/picoscope/Picoscope5000a.hpp>
 #include <fair/picoscope/Picoscope6000.hpp>
+#include <fair/picoscope/PicoscopeSignalGenerator.hpp>
+
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <string>
 
 using namespace std::string_literals;
 
@@ -25,52 +33,63 @@ constexpr size_t struct_size<gr::DataSet<gr::UncertainValue<float>>, 0, sizeof(g
 
 namespace fair::picoscope::test {
 
-// enumerate the picoscope types to be tested
-using PicoscopeTypes = std::tuple<Picoscope3000a, Picoscope4000a, Picoscope5000a, Picoscope6000>;
-
-template<typename T>
-using BulkTagSink = gr::testing::TagSink<T, gr::testing::ProcessFunction::USE_PROCESS_BULK>;
-
 constexpr std::size_t kMinPicoBufferSize = 65536UZ; // this is needed because otherwise even streaming buffers for UncertainValue will only get 4k buffer entries
 
-bool promptForTestCase(std::string_view testcase) {
-    std::println("{}", testcase);
-    static bool runAll = false;
-    if (runAll) {
-        return true;
+/// 50 mV and two codes of the ADC (the smallest step between two of `samples`): the extreme of many samples rounds up one code and
+/// its noise adds up to one more (a 5444B at 8 bit: 90 codes of 56 mV for ±5 V; a 1 V peak read as 18 to 20 codes, measured)
+[[nodiscard]] float levelTolerance(std::span<const float> samples) {
+    std::vector<float> levels(samples.begin(), samples.end());
+    std::ranges::sort(levels);
+    levels.erase(std::ranges::unique(levels).begin(), levels.end());
+    float step = 0.f;
+    for (std::size_t i = 1UZ; i < levels.size(); ++i) {
+        step = i == 1UZ ? levels[1] - levels[0] : std::min(step, levels[i] - levels[i - 1UZ]);
     }
-    static bool runNone = false;
-    if (runNone) {
-        return false;
-    }
-    std::print("Do you want to run this test? [Y]es, [s]kip, [a]ll, [n]one: ");
-    while (true) {
-        int ch = std::getchar();
-
-        switch (ch) {
-        case 'a': runAll = true; return true;
-        case 'y':
-        case 'Y': return true;
-        case 'n': runNone = true; return false;
-        case 's': return false;
-        case '\n': return true; // if we got only the newline, it uses the default 'Y'
-        default: std::ignore = std::getchar();
-        }
-
-        std::print("\ninvalid choice '{}', valid choices: [Y]es, [s]kip, [a]ll, [n]one: ", static_cast<char>(ch));
-        while ((ch = std::getchar()) != '\n') {
-        } // remove superfluous characters
-    }
-    std::println("");
+    return 0.05f + 2.f * step;
 }
 
-template<gr::DataSetLike T, PicoscopeImplementationLike PicoscopeT>
+/// asks whether to run `testcase`, one answer per line; once stdin is closed (unattended run), this and all later tests run,
+/// and so do all under ctest (`QA_PICOSCOPE_RUN_ALL`): it passes its own stdin through, a terminal or an open pipe
+bool promptForTestCase(std::string_view testcase) {
+    std::println("{}", testcase);
+    static bool runAll  = std::getenv("QA_PICOSCOPE_RUN_ALL") != nullptr;
+    static bool runNone = false;
+    if (runAll || runNone) {
+        return runAll;
+    }
+    std::print("Do you want to run this test? [Y]es, [s]kip, [a]ll, [n]one: ");
+    std::fflush(stdout);
+    std::string answer;
+    while (std::getline(std::cin, answer)) {
+        if (answer.empty() || answer == "y" || answer == "Y") {
+            return true;
+        }
+        if (answer == "s") {
+            return false;
+        }
+        if (answer == "a") {
+            runAll = true;
+            return true;
+        }
+        if (answer == "n") {
+            runNone = true;
+            return false;
+        }
+        std::print("invalid choice '{}', valid choices: [Y]es, [s]kip, [a]ll, [n]one: ", answer);
+        std::fflush(stdout);
+    }
+    std::println("stdin closed: running this and all following tests");
+    runAll = true;
+    return true;
+}
+
+template<gr::DataSetLike T, PicoscopeImplementationLike TPSImpl>
 void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, std::string triggerSource = "", bool testDigitalOutput = false) {
     using namespace boost::ut;
     using namespace gr;
     using namespace fair::picoscope;
 
-    if (!promptForTestCase(std::format("testRapidBlockBasic(n={}) - {} - {}", nCaptures, gr::meta::type_name<T>(), gr::meta::type_name<PicoscopeT>()))) {
+    if (!promptForTestCase(std::format("testRapidBlockBasic(n={}) - {} - {}", nCaptures, gr::meta::type_name<T>(), gr::meta::type_name<TPSImpl>()))) {
         return;
     }
 
@@ -94,12 +113,13 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
         {"channel_ranges", std::vector<float>{5.f}},
         {"trigger_threshold", 0.0f},
         {"channel_couplings", std::vector<std::string>{"AC"}},
+        {"digital_port_enable", testDigitalOutput},
         {"digital_port_invert_output", digitalPortInvertOutput},
     };
     if (!triggerSource.empty()) {
         params.insert_or_assign("trigger_source", triggerSource);
     }
-    auto& ps    = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>(params);
+    auto& ps    = flowGraph.emplaceBlock<Picoscope<T, TPSImpl>>(params);
     auto& sinkA = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", true}, {"log_tags", false}});
     auto& sinkB = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", true}, {"log_tags", false}});
     auto& sinkC = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -113,7 +133,7 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
     auto& sinkDigital = flowGraph.emplaceBlock<BulkTagSink<gr::DataSet<uint16_t>>>({{"log_samples", true}, {"log_tags", false}});
     expect(flowGraph.connect<"digitalOut", "in">(ps, sinkDigital).has_value());
 
-    if constexpr (std::is_same_v<Picoscope4000a, PicoscopeT>) {
+    if constexpr (std::is_same_v<Picoscope4000a, TPSImpl>) {
         auto& sinkE = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
         auto& sinkF = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
         auto& sinkG = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -156,15 +176,12 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
         }
     }
 
-    expect(eq(sinkB._nSamplesProduced, nCaptures)); // empty DataSets are published if channel is not active, TODO: this logic can be changed later
-    expect(eq(sinkB._samples.size(), nCaptures));
-    if (sinkB._samples.size() >= nCaptures) {
-        for (std::size_t iC = 0; iC < sinkB._samples.size(); iC++) {
-            expect(eq(sinkB._samples[iC].signal_values.size(), 0UZ));
-        }
-    }
+    expect(eq(sinkB._nSamplesProduced, 0UZ)) << "out#1 is beyond channel_ids: it publishes nothing";
 
-    if constexpr (PicoscopeT::kNDigitalChannels > 0) {
+    const bool digitalAcquired = TPSImpl::kNDigitalChannels > 0 && (testDigitalOutput || fair::picoscope::detail::isDigitalTrigger(triggerSource));
+    if (!digitalAcquired) {
+        expect(eq(sinkDigital._nSamplesProduced, 0UZ)) << "digital inputs not acquired: digitalOut publishes nothing";
+    } else {
         expect(eq(sinkDigital._nSamplesProduced, nCaptures)); // number of DataSets
         expect(eq(sinkDigital._samples.size(), nCaptures));   // number of DataSets
         if (sinkDigital._samples.size() >= nCaptures) {
@@ -186,7 +203,7 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
     }
 }
 
-template<typename T, PicoscopeImplementationLike PicoscopeT>
+template<typename T, PicoscopeImplementationLike TPSImpl>
 void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = false) {
     using namespace std::chrono;
     using namespace std::chrono_literals;
@@ -195,7 +212,7 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
     using namespace fair::picoscope;
     Graph flowGraph;
 
-    if (!promptForTestCase(std::format("testStreamingBasics - {} - {}", gr::meta::type_name<T>(), gr::meta::type_name<PicoscopeT>()))) {
+    if (!promptForTestCase(std::format("testStreamingBasics - {} - {}", gr::meta::type_name<T>(), gr::meta::type_name<TPSImpl>()))) {
         return;
     }
 
@@ -205,7 +222,7 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
     const bool     digitalPortUseExactValue = true;
     const uint16_t digitalPortExactValue    = 8; // 2^n, n = connected port index (assuming that only one port is connected)
 
-    auto& ps = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>({
+    auto& ps = flowGraph.emplaceBlock<Picoscope<T, TPSImpl>>({
         {"sample_rate", sampleRate},
         {"auto_arm", true},
         {"channel_ids", std::vector<std::string>{"A"}},
@@ -213,6 +230,7 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
         {"signal_units", std::vector<std::string>{"Test unit"}},
         {"channel_ranges", std::vector<float>{5.f}},
         {"channel_couplings", std::vector<std::string>{"AC"}},
+        {"digital_port_enable", testDigitalOutput},
         {"digital_port_invert_output", digitalPortInvertOutput},
     });
 
@@ -231,7 +249,7 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
     auto& sinkDigital = flowGraph.emplaceBlock<BulkTagSink<uint16_t>>({{"log_samples", testDigitalOutput}, {"log_tags", false}});
     expect(flowGraph.connect<"digitalOut", "in">(ps, sinkDigital, gr::EdgeParameters{.minBufferSize = kMinPicoBufferSize}).has_value());
 
-    if constexpr (std::is_same_v<Picoscope4000a, PicoscopeT>) {
+    if constexpr (std::is_same_v<Picoscope4000a, TPSImpl>) {
         auto& sinkE = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
         auto& sinkF = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
         auto& sinkG = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -246,16 +264,12 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
     // Explicitly start the picoscope because it takes quite some time
     // expect(nothrow([&ps] { ps.start(); }));
 
-    scheduler::Simple<scheduler::ExecutionPolicy::multiThreaded> sched{};
-    std::ignore = sched.exchange(std::move(flowGraph));
-    expect(sched.changeStateTo(lifecycle::State::INITIALISED).has_value());
-    expect(sched.changeStateTo(lifecycle::State::RUNNING).has_value());
+    RunningGraph running;
+    running.run(std::move(flowGraph));
     std::this_thread::sleep_for(kTestDuration);
-    const auto lifestateChangeResult = sched.changeStateTo(lifecycle::State::REQUESTED_STOP);
-    expect(lifestateChangeResult.has_value()) << [&lifestateChangeResult]() { return std::format("failed to set REQUESTED_STOP: {} at {}", lifestateChangeResult.error().message, lifestateChangeResult.error().sourceLocation); };
+    running.stop(); // the sinks are read once the scheduler stopped
 
     const auto measuredRate = static_cast<double>(sinkA._nSamplesProduced) / duration<double>(kTestDuration).count();
-    std::println("Produced in worker: {}", ps._nSamplesPublished);
     std::println("Configured rate: {}, Measured rate: {} ({:.2f}%), Duration: {} ms", sampleRate, static_cast<std::size_t>(measuredRate), measuredRate / static_cast<double>(sampleRate) * 100., duration_cast<milliseconds>(kTestDuration).count());
     std::println("Total samples: {}", sinkA._nSamplesProduced);
     std::println("Total tags: {}", tagMonitor._tags.size());
@@ -264,17 +278,28 @@ void testStreamingBasics(float sampleRate = 83000.f, bool testDigitalOutput = fa
     }
 
     expect(ge(sinkA._nSamplesProduced, static_cast<std::size_t>(sampleRate)));
-    expect(le(sinkA._nSamplesProduced, static_cast<std::size_t>(15.0f * sampleRate))); // 2 seconds
-    expect(le(sinkA._nSamplesProduced, sinkDigital._nSamplesProduced));
+    expect(le(sinkA._nSamplesProduced, static_cast<std::size_t>(15.0f * sampleRate))); // at most the test's 15 s
+    if (TPSImpl::kNDigitalChannels > 0 && testDigitalOutput) {
+        expect(le(sinkA._nSamplesProduced, sinkDigital._nSamplesProduced));
+    } else {
+        expect(eq(sinkDigital._nSamplesProduced, 0UZ)) << "digital inputs not acquired: digitalOut publishes nothing";
+    }
     expect(ge(tagMonitor._tags.size(), 1UZ));
     if (tagMonitor._tags.size() == 1UZ) {
         const auto& tag = tagMonitor._tags[0];
         expect(eq(tag.index, 0UZ));
-        expect(eq(tag.map.template value_or<float>(tag::kSampleRate, INFINITY), sampleRate));
+        expect(approx(tag.map.template value_or<float>(tag::kSampleRate, INFINITY), sampleRate, sampleRate * 1e-3f)) << "the device's actual rate, within a timebase step of the requested one";
         expect(eq(tag.map.template value_or<std::string>(tag::kSignalName, std::string{}), "Test signal"s));
-        expect(eq(tag.map.template value_or<std::string>(tag::kSignalUnit, std::string{}), "Test unit"s));
-        expect(eq(tag.map.template value_or<float>(tag::kSignalMin, INFINITY), -5.f));
-        expect(eq(tag.map.template value_or<float>(tag::kSignalMax, INFINITY), 5.f));
+        if constexpr (std::is_same_v<T, std::int16_t>) { // raw counts: the device's full scale, in counts
+            const float maxCount = tag.map.template value_or<float>(tag::kSignalMax, INFINITY);
+            expect(eq(tag.map.template value_or<std::string>(tag::kSignalUnit, std::string{}), "counts"s));
+            expect(maxCount == 32767.f || maxCount == 32512.f) << std::format("full scale {}", maxCount);
+            expect(eq(tag.map.template value_or<float>(tag::kSignalMin, INFINITY), -maxCount));
+        } else { // ±5 V range, no offsets: the input range
+            expect(eq(tag.map.template value_or<std::string>(tag::kSignalUnit, std::string{}), "Test unit"s));
+            expect(eq(tag.map.template value_or<float>(tag::kSignalMin, INFINITY), -5.f));
+            expect(eq(tag.map.template value_or<float>(tag::kSignalMax, INFINITY), 5.f));
+        }
     }
 
     // Digital output testing relies on the actual test setup.
@@ -294,10 +319,10 @@ const boost::ut::suite PicoscopeTests = [] {
     using namespace gr;
     using namespace fair::picoscope;
 
-    //"open and close"_test = []<PicoscopeImplementationLike PicoscopeT> {
-    //    //if (!promptForTestCase(std::format("open and close: {}", gr::meta::type_name<PicoscopeT>()))) { return; }
+    //"open and close"_test = []<PicoscopeImplementationLike TPSImpl> {
+    //    //if (!promptForTestCase(std::format("open and close: {}", gr::meta::type_name<TPSImpl>()))) { return; }
     //    Graph flowGraph;
-    //    auto& ps = flowGraph.emplaceBlock<Picoscope<DataSet<float>, PicoscopeT>>();
+    //    auto& ps = flowGraph.emplaceBlock<Picoscope<DataSet<float>, TPSImpl>>();
 
     //    // this takes time, so we do it a few times only
     //    for (auto i = 0; i < 3; i++) {
@@ -308,42 +333,46 @@ const boost::ut::suite PicoscopeTests = [] {
     //    }
     //} | PicoscopeTypes{};
 
-    "streaming basics"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        testStreamingBasics<int16_t, PicoscopeT>();
-        testStreamingBasics<float, PicoscopeT>();
-        testStreamingBasics<gr::UncertainValue<float>, PicoscopeT>();
-    } | PicoscopeTypes{};
+    forEachPicoscope("streaming basics", []<PicoscopeImplementationLike TPSImpl> {
+        testStreamingBasics<int16_t, TPSImpl>();
+        testStreamingBasics<float, TPSImpl>();
+        testStreamingBasics<gr::UncertainValue<float>, TPSImpl>();
+    });
 
-    "rapid block basics"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        testRapidBlockBasic<gr::DataSet<int16_t>, PicoscopeT>(1);
-        testRapidBlockBasic<gr::DataSet<float>, PicoscopeT>(1);
-        testRapidBlockBasic<gr::DataSet<gr::UncertainValue<float>>, PicoscopeT>(1);
+    forEachPicoscope("rapid block basics", []<PicoscopeImplementationLike TPSImpl> {
+        testRapidBlockBasic<gr::DataSet<int16_t>, TPSImpl>(1);
+        testRapidBlockBasic<gr::DataSet<float>, TPSImpl>(1);
+        testRapidBlockBasic<gr::DataSet<gr::UncertainValue<float>>, TPSImpl>(1);
 
         // static_assert(vir::detail::struct_size<gr::DataSet<gr::UncertainValue<float>>> == 0);
-    } | PicoscopeTypes{};
+    });
 
-    "rapid block digital port trigger"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        if constexpr (PicoscopeT::kNDigitalChannels == 0UZ) {
-            return;
+    forEachPicoscope("rapid block digital port trigger", []<PicoscopeImplementationLike TPSImpl> {
+        if (!picoscopePresence<TPSImpl>().digitalPorts) {
+            return; // not a mixed-signal model
         }
         // TODO: Skipped because it requires proper configuration and Timing card. Skipping does not work for parameterized tests: https://github.com/boost-ext/ut/issues/555
         // This requires proper setup, for example, using `test-timing` to generate external timing events,
         // configuring the timing receiver to output pulses on IO1(2,3) for each event,
         // and connecting it to a digital input defined in `trigger_source`.
         // Implementing timing event generation directly in the test, similar to `qa_PicoscopeTiming`.
-        testRapidBlockBasic<gr::DataSet<int16_t>, PicoscopeT>(1, 1234567.f, "DI4", false);
-    } | PicoscopeTypes{};
+        testRapidBlockBasic<gr::DataSet<int16_t>, TPSImpl>(1, 1234567.f, "DI4", false);
+    });
 
     // todo: needs testing with hardware setup
-    //    "streaming digital output"_test = []<PicoscopeImplementationLike PicoscopeT> { testStreamingBasics<float, PicoscopeT>(4000, true); } | picoscopeTypes{};
+    //    "streaming digital output"_test = []<PicoscopeImplementationLike TPSImpl> { testStreamingBasics<float, TPSImpl>(4000, true); } | picoscopeTypes{};
 
     // todo: needs testing with hardware setup
-    //    "rapid block digital output"_test = []<PicoscopeImplementationLike PicoscopeT> { testRapidBlockBasic<gr::DataSet<float>, PicoscopeT>(1, 4000, "", true); } | picoscopeTypes{};
+    //    "rapid block digital output"_test = []<PicoscopeImplementationLike TPSImpl> { testRapidBlockBasic<gr::DataSet<float>, TPSImpl>(1, 4000, "", true); } | picoscopeTypes{};
 
-    "rapid block multiple captures"_test = []<PicoscopeImplementationLike PicoscopeT> { testRapidBlockBasic<DataSet<float>, PicoscopeT>(3); } | PicoscopeTypes{};
+    forEachPicoscope("rapid block multiple captures", []<PicoscopeImplementationLike TPSImpl> { testRapidBlockBasic<DataSet<float>, TPSImpl>(3); });
 
-    "rapid block 3 channels"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        if (!promptForTestCase(std::format("rapid block 3 channels: {}", gr::meta::type_name<PicoscopeT>()))) {
+    forEachPicoscope("rapid block 3 channels", []<PicoscopeImplementationLike TPSImpl> {
+        if (!promptForTestCase(std::format("rapid block 3 channels: {}", gr::meta::type_name<TPSImpl>()))) {
+            return;
+        }
+        if (picoscopePresence<TPSImpl>().usbPowered) {
+            std::println("skipped: the unit runs on USB power, channel C is off");
             return;
         }
         constexpr gr::Size_t kPreSamples   = 33;
@@ -353,7 +382,7 @@ const boost::ut::suite PicoscopeTests = [] {
         using T                            = DataSet<float>;
 
         Graph flowGraph;
-        auto& ps = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>({
+        auto& ps = flowGraph.emplaceBlock<Picoscope<T, TPSImpl>>({
             {"sample_rate", 10000.f},
             {"pre_samples", kPreSamples},
             {"post_samples", kPostSamples},
@@ -378,7 +407,7 @@ const boost::ut::suite PicoscopeTests = [] {
         auto& sinkDigital = flowGraph.emplaceBlock<BulkTagSink<gr::DataSet<uint16_t>>>({{"log_samples", false}, {"log_tags", false}});
         expect(flowGraph.connect<"digitalOut", "in">(ps, sinkDigital).has_value());
 
-        if constexpr (std::is_same_v<Picoscope4000a, PicoscopeT>) {
+        if constexpr (std::is_same_v<Picoscope4000a, TPSImpl>) {
             auto& sinkE = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkF = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkG = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -397,23 +426,92 @@ const boost::ut::suite PicoscopeTests = [] {
         expect(eq(sinkA._nSamplesProduced, kNCaptures));
         expect(eq(sinkB._nSamplesProduced, kNCaptures));
         expect(eq(sinkC._nSamplesProduced, kNCaptures));
-        expect(eq(sinkD._nSamplesProduced, kNCaptures)); // empty DataSets
+        expect(eq(sinkD._nSamplesProduced, 0UZ)) << "out#3 is beyond channel_ids: it publishes nothing";
 
-        const bool allSameSize = sinkA._samples.size() == sinkB._samples.size() && sinkB._samples.size() == sinkC._samples.size() && sinkC._samples.size() == sinkD._samples.size();
+        const bool allSameSize = sinkA._samples.size() == sinkB._samples.size() && sinkB._samples.size() == sinkC._samples.size();
         expect(allSameSize);
 
-        if (sinkA._samples.size() >= kNCaptures) {
+        if (allSameSize && sinkA._samples.size() >= kNCaptures) {
             for (std::size_t iC = 0; iC < sinkA._samples.size(); iC++) {
                 expect(eq(sinkA._samples[iC].signal_values.size(), kTotalSamples));
                 expect(eq(sinkB._samples[iC].signal_values.size(), kTotalSamples));
                 expect(eq(sinkC._samples[iC].signal_values.size(), kTotalSamples));
-                expect(eq(sinkD._samples[iC].signal_values.size(), 0UZ));
             }
         }
-    } | PicoscopeTypes{};
+    });
 
-    "rapid block continuous"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        if (!promptForTestCase(std::format("rapid block continuous: {}", gr::meta::type_name<PicoscopeT>()))) {
+    // the bench wires the signal generator's output to channel A: the acquisition block reads back what the generator block sets
+    const auto awgLoopback = []<PicoscopeImplementationLike TPSImpl>(std::string_view name, gr::property_map generatorSettings, std::vector<float> arbitrary, auto check) {
+        if (!promptForTestCase(std::format("{} (signal generator wired to A): {}", name, gr::meta::type_name<TPSImpl>()))) {
+            return;
+        }
+        Graph flowGraph;
+        auto& ps        = flowGraph.emplaceBlock<Picoscope<float, TPSImpl>>({{"sample_rate", 100'000.f}, {"channel_ids", std::vector<std::string>{"A"}}, {"channel_ranges", std::vector<float>{5.f}}});
+        auto& sinkA     = flowGraph.emplaceBlock<BulkTagSink<float>>({{"log_samples", true}, {"log_tags", false}});
+        auto& generator = flowGraph.emplaceBlock<PicoscopeSignalGenerator<TPSImpl>>(std::move(generatorSettings));
+        expect(flowGraph.connect<"out#0", "in">(ps, sinkA, gr::EdgeParameters{.minBufferSize = 1UZ << 18}).has_value()) << fatal;
+        if (!arbitrary.empty()) {
+            auto& source = flowGraph.emplaceBlock<WaveformSource>({{"waveform", std::move(arbitrary)}});
+            expect(flowGraph.connect<"out", "in">(source, generator).has_value()) << fatal;
+        }
+        ReleasedEvent* event = nullptr; // fired once the unit is open, so the generator is ready for it
+        if (generator.trigger_filter.value.size() > 0UZ) {
+            event = std::addressof(flowGraph.emplaceBlock<ReleasedEvent>({{"event_name", generator.trigger_filter.value}}));
+            expect(flowGraph.connect<"out", "timingIn">(*event, generator).has_value()) << fatal;
+        }
+        RunningGraph running;
+        running.run(std::move(flowGraph));
+        expect(awaitCondition(std::chrono::seconds(20), [&] { return sinkA._nSamplesProduced >= 10'000UZ; })) << "no samples" << fatal; // the open takes seconds
+        if (event != nullptr) {
+            event->_released = true;
+        }
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return sinkA._nSamplesProduced >= 200'000UZ; })) << "the stream stalled" << fatal;
+        running.stop();
+        check(std::span<const float>(sinkA._samples));
+    };
+
+    forEachPicoscope("signal generator: built-in sine", [&]<PicoscopeImplementationLike TPSImpl> {
+        awgLoopback.template operator()<TPSImpl>("signal generator: built-in sine", {{"signal_type", std::string{"Sine"}}, {"frequency", 1000.0}, {"amplitude", 1.f}}, {}, [](std::span<const float> samples) {
+            const auto  last  = samples.last(50'000UZ); // 0.5 s at 100 kS/s, long after the generator was set
+            std::size_t rises = 0UZ;
+            for (std::size_t i = 1UZ; i < last.size(); ++i) {
+                rises += last[i - 1UZ] < 0.f && last[i] >= 0.f ? 1UZ : 0UZ;
+            }
+            expect(approx(rises, 500UZ, 5UZ)) << "1 kHz: 500 periods in 0.5 s";
+            const float tolerance = levelTolerance(last);
+            expect(approx(std::ranges::max(last), 1.f, tolerance) && approx(std::ranges::min(last), -1.f, tolerance)) << std::format("1 V peak: {} … {} V, ± {} V", std::ranges::min(last), std::ranges::max(last), tolerance);
+        });
+    });
+
+    forEachPicoscope("signal generator: arbitrary waveform", [&]<PicoscopeImplementationLike TPSImpl> {
+        const auto           ramp = std::views::iota(0, 1000) | std::views::transform([](int i) { return static_cast<float>(i) / 999.f; }) | std::ranges::to<std::vector>(); // 0 … 1
+        awgLoopback.template operator()<TPSImpl>("signal generator: arbitrary waveform", {{"signal_type", std::string{"Arbitrary"}}, {"frequency", 100.0}, {"amplitude", 2.f}, {"offset", -1.f}}, ramp, [](std::span<const float> samples) {
+            const auto  last   = samples.last(50'000UZ);
+            std::size_t resets = 0UZ;
+            for (std::size_t i = 1UZ; i < last.size(); ++i) {
+                resets += last[i] < last[i - 1UZ] - 1.f ? 1UZ : 0UZ;
+            }
+            expect(approx(resets, 50UZ, 2UZ)) << "the ramp restarts 100 times per second";
+            const float tolerance = levelTolerance(last);
+            expect(approx(std::ranges::max(last), 1.f, tolerance) && approx(std::ranges::min(last), -1.f, tolerance)) << std::format("2 · ramp − 1: {} … {} V, ± {} V", std::ranges::min(last), std::ranges::max(last), tolerance);
+        });
+    });
+
+    forEachPicoscope("signal generator: burst per timing tag", [&]<PicoscopeImplementationLike TPSImpl> {
+        awgLoopback.template operator()<TPSImpl>("signal generator: burst per timing tag", {{"signal_type", std::string{"Square"}}, {"frequency", 1000.0}, {"amplitude", 1.f}, {"trigger_filter", std::string{"EVT"}}, {"burst_periods", gr::Size_t{5}}}, {}, [](std::span<const float> samples) {
+            std::vector<std::size_t> rises; // between bursts the generator holds the waveform's end value (4824A: the square's low level)
+            for (std::size_t i = 1UZ; i < samples.size(); ++i) {
+                if (samples[i - 1UZ] < 0.f && samples[i] >= 0.f) {
+                    rises.push_back(i);
+                }
+            }
+            expect(eq(rises.size(), 5UZ) >> fatal) << std::format("5 periods from the one tag; rising zero crossings at {}", rises | std::views::take(8));
+            expect(approx(rises.back() - rises.front(), 400UZ, 4UZ)) << "1 kHz: 100 samples apart at 100 kS/s";
+        });
+    });
+
+    forEachPicoscope("rapid block continuous", []<PicoscopeImplementationLike TPSImpl> {
+        if (!promptForTestCase(std::format("rapid block continuous: {}", gr::meta::type_name<TPSImpl>()))) {
             return;
         }
         using namespace std::chrono_literals;
@@ -431,7 +529,7 @@ const boost::ut::suite PicoscopeTests = [] {
         const auto      expectedDatasets  = static_cast<size_t>(std::floor(kTestDurationSecs / kTimePerDataset));
 
         Graph flowGraph;
-        auto& ps = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>({
+        auto& ps = flowGraph.emplaceBlock<Picoscope<T, TPSImpl>>({
             {"sample_rate", kSampleRate},
             {"pre_samples", kPreSamples},
             {"post_samples", kPostSamples},
@@ -455,7 +553,7 @@ const boost::ut::suite PicoscopeTests = [] {
         auto& sinkDigital = flowGraph.emplaceBlock<BulkTagSink<gr::DataSet<uint16_t>>>({{"log_samples", false}, {"log_tags", false}});
         expect(flowGraph.connect<"digitalOut", "in">(ps, sinkDigital).has_value());
 
-        if constexpr (std::is_same_v<Picoscope4000a, PicoscopeT>) {
+        if constexpr (std::is_same_v<Picoscope4000a, TPSImpl>) {
             auto& sinkE = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkF = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkG = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -469,12 +567,10 @@ const boost::ut::suite PicoscopeTests = [] {
 
         // Explicitly start the picoscope block because it takes quite some time
         expect(nothrow([&ps] { ps.start(); }));
-        scheduler::Simple<scheduler::ExecutionPolicy::multiThreaded> sched{};
-        std::ignore = sched.exchange(std::move(flowGraph));
-        expect(sched.changeStateTo(lifecycle::State::INITIALISED).has_value());
-        expect(sched.changeStateTo(lifecycle::State::RUNNING).has_value());
+        RunningGraph running;
+        running.run(std::move(flowGraph));
         std::this_thread::sleep_for(kTestDuration);
-        expect(sched.changeStateTo(lifecycle::State::REQUESTED_STOP).has_value());
+        running.stop(); // the sinks are read once the scheduler stopped
 
         std::println("rapid block continuous: producedDatasets:{}, expectedDatasets: {}", sinkA._nSamplesProduced, expectedDatasets);
         expect(le(sinkA._nSamplesProduced, expectedDatasets)); // we can never get more datasets than if re-arming was instantaneous
@@ -483,42 +579,10 @@ const boost::ut::suite PicoscopeTests = [] {
         for (auto& sample : sinkA._samples) {
             expect(eq(sample.signal_values.size(), kTotalSamples));
         }
-    } | PicoscopeTypes{};
+    });
 
-    "tagContainsTrigger"_test = [] {
-        std::println("tagContainsTrigger");
-        using namespace std::chrono_literals;
-        using namespace gr::tag;
-
-        const auto testCase = [](bool expectedResult, const std::string& triggerNameAndCtx, const std::string& tagTriggerName, const std::string& tagCtx, bool includeCtx) { //
-            const auto tag = Tag(0, includeCtx ? property_map{{kTriggerName, tagTriggerName}, {kContext, tagCtx}}                                                            //
-                                               : property_map{{kTriggerName, tagTriggerName}});
-            const bool res = detail::tagContainsTrigger(tag.map, detail::createTriggerNameAndCtx(triggerNameAndCtx));
-            expect(eq(expectedResult, res)) << std::format("triggerNameAndCtx:{}, tag.map:{}", triggerNameAndCtx, tag.map);
-        };
-
-        // both trigger_name and ctx are set
-        testCase(true, "trigger1/ctx1", "trigger1", "ctx1", true);
-        testCase(false, "trigger1/ctx1", "trigger2", "ctx1", true); // incorrect trigger_name
-        testCase(false, "trigger1/ctx1", "trigger1", "ctx2", true); // incorrect ctx
-        testCase(false, "trigger1/ctx1", "trigger1", "", true);     // empty ctx
-        testCase(false, "trigger1/ctx1", "trigger1", "", false);    // no ctx key in tag.map
-
-        // both trigger_name and empty ctx are set
-        testCase(true, "trigger1/", "trigger1", "", true);
-        testCase(false, "trigger1/", "trigger2", "", true);     // incorrect trigger_name
-        testCase(false, "trigger1/", "trigger1", "ctx2", true); // incorrect ctx
-        testCase(false, "trigger1/", "trigger1", "", false);    // no ctx key in tag.map
-
-        // only trigger_name is set
-        testCase(false, "trigger1", "trigger2", "ctx1", true); // incorrect trigger_name
-        testCase(true, "trigger1", "trigger1", "ctx2", true);  // incorrect ctx
-        testCase(true, "trigger1", "trigger1", "", true);      // empty ctx
-        testCase(true, "trigger1", "trigger1", "", false);     // no ctx key in tag.map
-    };
-
-    "rapid block arm/disarm trigger"_test = []<PicoscopeImplementationLike PicoscopeT> {
-        if (!promptForTestCase(std::format("rapid block arm/disarm trigger: {}", gr::meta::type_name<PicoscopeT>()))) {
+    forEachPicoscope("rapid block arm/disarm trigger", []<PicoscopeImplementationLike TPSImpl> {
+        if (!promptForTestCase(std::format("rapid block arm/disarm trigger: {}", gr::meta::type_name<TPSImpl>()))) {
             return;
         }
         using namespace std::chrono_literals;
@@ -553,7 +617,7 @@ const boost::ut::suite PicoscopeTests = [] {
             gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = 8800, .map = createTriggerPropertyMap("CMD_BP_START", "FAIR.SELECTOR.C=1:S=1:P=1", static_cast<std::uint64_t>(8800))}, // OK
         }; // disarm trigger
 
-        auto& ps = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>({
+        auto& ps = flowGraph.emplaceBlock<Picoscope<T, TPSImpl>>({
             {"sample_rate", kSampleRate},
             {"pre_samples", kPreSamples},
             {"post_samples", kPostSamples},
@@ -580,7 +644,7 @@ const boost::ut::suite PicoscopeTests = [] {
         auto& sinkDigital = flowGraph.emplaceBlock<BulkTagSink<gr::DataSet<uint16_t>>>({{"log_samples", false}, {"log_tags", false}});
         expect(flowGraph.connect<"digitalOut", "in">(ps, sinkDigital).has_value());
 
-        if constexpr (std::is_same_v<Picoscope4000a, PicoscopeT>) {
+        if constexpr (std::is_same_v<Picoscope4000a, TPSImpl>) {
             auto& sinkE = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkF = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkG = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -594,25 +658,23 @@ const boost::ut::suite PicoscopeTests = [] {
 
         // Explicitly start the picoscope block because it takes quite some time
         expect(nothrow([&ps] { ps.start(); }));
-        scheduler::Simple<scheduler::ExecutionPolicy::multiThreaded> sched{};
-        std::ignore = sched.exchange(std::move(flowGraph));
-        expect(sched.changeStateTo(lifecycle::State::INITIALISED).has_value());
-        expect(sched.changeStateTo(lifecycle::State::RUNNING).has_value());
+        RunningGraph running;
+        running.run(std::move(flowGraph));
         std::this_thread::sleep_for(kTestDuration);
-        expect(sched.changeStateTo(lifecycle::State::REQUESTED_STOP).has_value());
+        running.stop(); // the sinks are read once the scheduler stopped
 
         expect(ge(sinkA._nSamplesProduced, 1UZ));
         for (auto& sample : sinkA._samples) {
             expect(eq(sample.signal_values.size(), kTotalSamples));
         }
-    } | PicoscopeTypes{};
+    });
 
-    "rapid partial captures"_test = []<PicoscopeImplementationLike PicoscopeT> {
+    forEachPicoscope("rapid partial captures", []<PicoscopeImplementationLike TPSImpl> {
         // This test verifies that if a capture is disarmed before the nCaptures triggers have been processed, we will get an update with all the
         // captures that have been captured before the dis-arm
         // For this the test arms the scope for 4500 samples at 1 kS/s, so for 4 seconds and requests 10 captures of 1005 samples => around 1 second each
         // The expected outcome is, that only the 4 updates occurring in the armed window will be published.
-        if (!promptForTestCase(std::format("rapid partial captures: {}", std::string(gr::meta::type_name<PicoscopeT>())))) {
+        if (!promptForTestCase(std::format("rapid partial captures: {}", std::string(gr::meta::type_name<TPSImpl>())))) {
             return;
         }
         using namespace std::chrono_literals;
@@ -624,7 +686,9 @@ const boost::ut::suite PicoscopeTests = [] {
         constexpr gr::Size_t kPostSamples  = 1000;
         constexpr gr::Size_t kPreSamples   = 5;
         constexpr gr::Size_t kTotalSamples = kPostSamples + kPreSamples;
-        constexpr auto       kTestDuration = 12s;
+        constexpr auto       kOpenTime     = 10s; // a 4824A takes about 5 s to open (asynchronously, after RUNNING): arm only after that
+        constexpr auto       kTestDuration = kOpenTime + 12s;
+        constexpr auto       kOpenSamples  = static_cast<std::uint64_t>(kSampleRate) * static_cast<std::uint64_t>(kOpenTime.count());
         constexpr gr::Size_t kNCaptures    = 10;
 
         const auto createTriggerPropertyMap = [](const std::string& triggerName, const std::string& context, std::uint64_t time, float offset = 0.f) { //
@@ -646,11 +710,11 @@ const boost::ut::suite PicoscopeTests = [] {
         });
 
         clockSrc.tags = {
-            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = 1000, .map = createTriggerPropertyMap("CMD_BP_START", "FAIR.SELECTOR.C=1:S=1:P=1", static_cast<std::uint64_t>(1000))}, //
-            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = 6000, .map = createTriggerPropertyMap("CMD_BP_STOP", "FAIR.SELECTOR.C=1:S=1:P=1", static_cast<std::uint64_t>(6000))},  // disarm trigger
+            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = kOpenSamples + 1000, .map = createTriggerPropertyMap("CMD_BP_START", "FAIR.SELECTOR.C=1:S=1:P=1", kOpenSamples + 1000)}, //
+            gr::basic::ClockSource<std::uint8_t>::ClockTag{.index = kOpenSamples + 6000, .map = createTriggerPropertyMap("CMD_BP_STOP", "FAIR.SELECTOR.C=1:S=1:P=1", kOpenSamples + 6000)},  // disarm trigger
         };
 
-        auto& ps = flowGraph.emplaceBlock<Picoscope<T, PicoscopeT>>({
+        auto& ps = flowGraph.emplaceBlock<Picoscope<T, TPSImpl>>({
             {"sample_rate", kSampleRate},
             {"pre_samples", kPreSamples},
             {"post_samples", kPostSamples},
@@ -677,7 +741,7 @@ const boost::ut::suite PicoscopeTests = [] {
         auto& sinkDigital = flowGraph.emplaceBlock<BulkTagSink<gr::DataSet<uint16_t>>>({{"log_samples", false}, {"log_tags", false}});
         expect(flowGraph.connect<"digitalOut", "in">(ps, sinkDigital).has_value());
 
-        if constexpr (std::is_same_v<Picoscope4000a, PicoscopeT>) {
+        if constexpr (std::is_same_v<Picoscope4000a, TPSImpl>) {
             auto& sinkE = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkF = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
             auto& sinkG = flowGraph.emplaceBlock<BulkTagSink<T>>({{"log_samples", false}, {"log_tags", false}});
@@ -702,15 +766,15 @@ const boost::ut::suite PicoscopeTests = [] {
         std::this_thread::sleep_for(kTestDuration);
         std::println("stopping scheduler");
         gr::emit<gr::message::Command::Set>(toScheduler, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
-        std::println("stopped scheduler");
+        expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == gr::lifecycle::State::STOPPED; })) << fatal; // the sinks are read once the scheduler stopped
 
         expect(ge(sinkA._nSamplesProduced, 1UZ));
         for (auto& sample : sinkA._samples) {
             expect(eq(sample.signal_values.size(), kTotalSamples));
         }
-    } | PicoscopeTypes{}; //| std::tuple<Picoscope3000a>{}; //
+    });
 };
 
 } // namespace fair::picoscope::test
 
-int main() { /* tests are statically executed */ }
+int main() { return boost::ut::cfg<>.run({.report_errors = true}) ? 1 : 0; }

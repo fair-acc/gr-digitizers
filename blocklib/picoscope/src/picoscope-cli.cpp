@@ -6,6 +6,9 @@
 
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <print>
 #include <ranges>
 #include <thread>
@@ -20,6 +23,47 @@
 #include <fair/picoscope/SettingsEditor.hpp>
 
 namespace fair::picoscope::cli {
+/**
+ * Type erased Wrapper (mainly used for interactive demo).
+ */
+class PicoscopeDynamicWrapperBase {
+public:
+    virtual ~PicoscopeDynamicWrapperBase()                                                                                                                                                                = default;
+    virtual std::expected<void, Error>                poll(std::optional<std::function<void(std::span<std::span<const std::int16_t>>, int16_t)>> fn)                                                      = 0;
+    virtual std::vector<ChannelName>                  getChannelIds()                                                                                                                                     = 0;
+    [[nodiscard]] virtual const ChannelConfig&        getChannelConfig(std::size_t) const                                                                                                                 = 0;
+    virtual void                                      configureChannel(std::size_t, ChannelConfig)                                                                                                        = 0;
+    [[nodiscard]] virtual const TriggerConfig&        getTriggerConfig() const                                                                                                                            = 0;
+    virtual void                                      configureTrigger(TriggerConfig config)                                                                                                              = 0;
+    [[nodiscard]] virtual const std::optional<Error>& getLastError() const                                                                                                                                = 0;
+    virtual bool                                      ready()                                                                                                                                             = 0;
+    virtual const DeviceInformation&                  getDeviceInfo()                                                                                                                                     = 0;
+    [[nodiscard]] virtual std::int16_t                maxValue() const                                                                                                                                    = 0;
+    virtual void                                      startStreamingAcquisition(float freq, bool enableDigital)                                                                                           = 0;
+    virtual void                                      startTriggeredAcquisition(float freq, std::size_t pre, std::size_t post, std::size_t nCaptures, std::function<void()> callback, bool enableDigital) = 0;
+    virtual void                                      stopAcquisition()                                                                                                                                   = 0;
+};
+template<PicoscopeImplementationLike TPSImplementation>
+class PicoscopeDynamicWrapper final : public PicoscopeDynamicWrapperBase {
+public:
+    PicoscopeWrapper<TPSImplementation> instance;
+    explicit PicoscopeDynamicWrapper(std::string_view serial, bool verbose) : instance{serial, verbose} {};
+    ~PicoscopeDynamicWrapper() override = default;
+    std::expected<void, Error>                poll(std::optional<std::function<void(std::span<std::span<const std::int16_t>>, int16_t)>> fn) override { return instance.poll(fn); }
+    std::vector<ChannelName>                  getChannelIds() override { return instance.getChannelIds(); };
+    [[nodiscard]] const ChannelConfig&        getChannelConfig(std::size_t id) const override { return instance.getChannelConfig(id); };
+    void                                      configureChannel(std::size_t id, ChannelConfig config) override { return instance.configureChannel(id, config); };
+    [[nodiscard]] const TriggerConfig&        getTriggerConfig() const override { return instance.getTriggerConfig(); };
+    void                                      configureTrigger(TriggerConfig config) override { return instance.configureTrigger(config); };
+    [[nodiscard]] const std::optional<Error>& getLastError() const override { return instance.getLastError(); };
+    bool                                      ready() override { return instance.ready(); };
+    const DeviceInformation&                  getDeviceInfo() override { return instance.getDeviceInfo(); }
+    [[nodiscard]] std::int16_t                maxValue() const override { return instance.maxValue(); }
+    void                                      startStreamingAcquisition(float freq, bool enableDigital) override { instance.startStreamingAcquisition(freq, enableDigital); }
+    void                                      startTriggeredAcquisition(float freq, std::size_t pre, std::size_t post, std::size_t nCaptures, const std::function<void()> callback, bool enableDigital) override { instance.startTriggeredAcquisition(freq, pre, post, nCaptures, callback, enableDigital); }
+    void                                      stopAcquisition() override { instance.stopAcquisition(); };
+};
+
 static auto enumeratePicoscopes() {
     using std::views::split;
     using std::views::transform;
@@ -49,25 +93,22 @@ struct ChannelData {
     std::size_t                                    updates    = 0UZ;
     bool                                           overrange  = false;
     std::size_t                                    i          = 0;
-    ChannelName                                    id;
+    ChannelName                                    id{};
     ChannelConfig                                  channelConfig{};
-    std::chrono::high_resolution_clock::time_point lastUpdateTimestamp;
+    std::chrono::high_resolution_clock::time_point lastUpdateTimestamp{};
 };
 
 struct PicoscopeState {
-    std::string                                  model;
-    std::string                                  serial;
+    std::string                                  model{};
+    std::string                                  serial{};
     bool                                         reinit = true;
     std::vector<ChannelData>                     data{};
     std::vector<std::uint16_t>                   digitalData{};
     std::unique_ptr<PicoscopeDynamicWrapperBase> scope{};
     float                                        sample_rate      = 1000.f;
     AcquisitionMode                              acquisition_mode = AcquisitionMode::Streaming;
-    std::string                                  trigger_channel;
-    int                                          data_type;
-    std::string                                  active_channels;
+    std::string                                  triggerChannel{};
     AnalogChannelRange                           channel_range = AnalogChannelRange::ps5V;
-    std::string                                  picoscope_model;
     std::size_t                                  pre           = 100;
     std::size_t                                  post          = 900;
     std::size_t                                  nCaptures     = 10;
@@ -121,14 +162,17 @@ int main() {
             for (const ChannelData& config : picoscope.data) { // update channel configuration
                 picoscope.scope->configureChannel(config.i, config.channelConfig);
             }
-            int16_t maxValue = std::numeric_limits<int16_t>::max();
+            const auto appendVolts = [maxValue = static_cast<double>(picoscope.scope->maxValue())](ChannelData& channel, std::span<const int16_t> counts) {
+                const double voltsPerCount = static_cast<double>(toAnalogChannelRangeValue(channel.channelConfig.range)) / maxValue;
+                std::ranges::copy(counts | std::views::transform([voltsPerCount](int16_t x) { return static_cast<double>(x) * voltsPerCount; }), std::back_inserter(channel.values));
+            };
             if (picoscope.acquisition_mode == AcquisitionMode::Streaming) {
-                std::ignore = picoscope.scope->poll([&picoscope, &maxValue](std::span<std::span<const int16_t>> values, const int16_t overrange) {
+                std::ignore = picoscope.scope->poll([&picoscope, &appendVolts](std::span<std::span<const int16_t>> values, const int16_t overrange) {
                     std::size_t processed = 0;
                     if (!values.empty()) {
                         const std::chrono::high_resolution_clock::time_point now = std::chrono::high_resolution_clock::now();
                         for (auto [driverData, result] : std::views::zip(values, picoscope.data | std::views::filter([](const ChannelData& x) { return x.channelConfig.enable; }))) {
-                            std::ranges::copy(driverData | std::views::transform([maxValue, &result](auto x) { return static_cast<double>(x) * static_cast<double>(result.channelConfig.range) / static_cast<double>(maxValue); }), std::back_inserter(result.values));
+                            appendVolts(result, driverData);
                             result.lastUpdate = driverData.size();
                             result.updates += driverData.size();
                             result.overrange           = overrange & (1 << result.i);
@@ -142,7 +186,7 @@ int main() {
                 });
             } else {
                 bool first  = true;
-                std::ignore = picoscope.scope->poll([&picoscope, &maxValue, &first](std::span<std::span<const int16_t>> values, const int16_t overrange) {
+                std::ignore = picoscope.scope->poll([&picoscope, &appendVolts, &first](std::span<std::span<const int16_t>> values, const int16_t overrange) {
                     if (!values.empty()) {
                         const std::chrono::high_resolution_clock::time_point now       = std::chrono::high_resolution_clock::now();
                         std::size_t                                          processed = 0;
@@ -153,7 +197,7 @@ int main() {
                                 result.values.reserve(samples);
                                 // todo: obtain acquisition settings and preallocate vector size
                             }
-                            std::ranges::copy(driverData | std::views::transform([maxValue, &result](auto x) { return static_cast<double>(x) * static_cast<double>(result.channelConfig.range) / static_cast<double>(maxValue); }), std::back_inserter(result.values));
+                            appendVolts(result, driverData);
                             result.lastUpdate = driverData.size();
                             result.updates += driverData.size();
                             result.overrange           = overrange & (1 << result.i);
@@ -261,20 +305,20 @@ int main() {
                 // trigger settings
                 TriggerConfig triggerConfig        = picoscope.scope->getTriggerConfig();
                 bool          triggerConfigChanged = false;
-                if (editor.renderSetting(std::pair{psCol++, row}, 1, picoscope.trigger_channel, "set channel id for trigger")) {
-                    if (picoscope.trigger_channel.starts_with("DI")) {
-                        triggerConfig.source      = static_cast<unsigned int>(strtoul(picoscope.trigger_channel.substr(2).data(), nullptr, 10));
-                        picoscope.trigger_channel = std::format("DI{}", std::get<unsigned int>(triggerConfig.source));
-                    } else if (std::optional<ChannelName> analogChannel = magic_enum::enum_cast<ChannelName>(picoscope.trigger_channel); analogChannel.has_value()) {
-                        triggerConfig.source      = analogChannel.value();
-                        picoscope.trigger_channel = magic_enum::enum_name(std::get<ChannelName>(triggerConfig.source));
+                if (editor.renderSetting(std::pair{psCol++, row}, 1, picoscope.triggerChannel, "set channel id for trigger")) {
+                    if (picoscope.triggerChannel.starts_with("DI")) {
+                        triggerConfig.source     = static_cast<unsigned int>(strtoul(picoscope.triggerChannel.substr(2).data(), nullptr, 10));
+                        picoscope.triggerChannel = std::format("DI{}", std::get<unsigned int>(triggerConfig.source));
+                    } else if (std::optional<ChannelName> analogChannel = magic_enum::enum_cast<ChannelName>(picoscope.triggerChannel); analogChannel.has_value()) {
+                        triggerConfig.source     = analogChannel.value();
+                        picoscope.triggerChannel = magic_enum::enum_name(std::get<ChannelName>(triggerConfig.source));
                     } else {
-                        triggerConfig.source      = {};
-                        picoscope.trigger_channel = "";
+                        triggerConfig.source     = {};
+                        picoscope.triggerChannel = "";
                     }
                     triggerConfigChanged = true;
                 }
-                triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.threshold, "trigger threshold");
+                triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.threshold, "trigger threshold [V at the ADC]");
                 triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.direction, "trigger direction");
                 triggerConfigChanged |= editor.renderSetting(std::pair{psCol++, row}, 1, triggerConfig.delay, "trigger delay");
                 if (triggerConfigChanged) {

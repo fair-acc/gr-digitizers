@@ -1,5 +1,7 @@
 #include <boost/ut.hpp>
 
+#include "PicoscopeTestHelper.hpp"
+
 #include <fair/picoscope/Picoscope3000a.hpp>
 #include <fair/picoscope/Picoscope4000a.hpp>
 #include <fair/picoscope/Picoscope5000a.hpp>
@@ -14,9 +16,6 @@ using namespace std::string_literals;
 
 namespace fair::picoscope::test {
 
-// enumerate the picoscope types to be tested
-using PicoscopeTypes = std::tuple<Picoscope3000a, Picoscope4000a, Picoscope5000a, Picoscope6000>;
-
 /**
  * These Tests test the picoscope c++ wrappers with the basic workflows described in the manuals for streaming and rapid block mode
  * There is not dependency to gnuradio4 to keep these tests deliberately simple.
@@ -27,9 +26,9 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
     using namespace gr;
     using namespace fair::picoscope;
 
-    "open and close"_test = []<PicoscopeImplementationLike PSImpl>() {
-        PSImpl      picoscope{};
-        PICO_STATUS openResult = picoscope.openUnit("");
+    forEachPicoscope("open and close", []<PicoscopeImplementationLike TPSImpl>() {
+        TPSImpl     picoscope{};
+        PICO_STATUS openResult = openUnitConfirmed(picoscope);
         expect(openResult == PICO_OK) << [&]() { return std::format("failed to open picoscope: {}", openResult); } << fatal;
         std::array<int8_t, 50> string{};
         int16_t                len;
@@ -39,30 +38,19 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         std::string hwVersion = {reinterpret_cast<char*>(string.data()), static_cast<std::size_t>(len - 1)};
         expect(picoscope.getUnitInfo(string.data(), string.size(), &len, PICO_BATCH_AND_SERIAL) == PICO_OK) << fatal;
         std::string serial = {reinterpret_cast<char*>(string.data()), static_cast<std::size_t>(len - 1)};
-        uint16_t    updatesRequired;
-        auto        fwUpdates = [&]() {
-            if constexpr (requires { picoscope.checkFirmwareUpdates(&updatesRequired); }) {
-                return picoscope.checkFirmwareUpdates();
-            } else {
-                return std::vector<std::pair<std::string, PICO_FIRMWARE_INFO>>{};
-            }
-        }();
         expect(picoscope.closeUnit() == PICO_OK) << fatal;
-        std::println("Checked Picoscope: variant:{}, hw_version: {}, batch/serial: {}, nFirmwareInfo = {}, updatesRequired = {}", variant, hwVersion, serial, fwUpdates.size(), updatesRequired);
-        for (auto info : fwUpdates) {
-            std::println("  - {}, currentVersion: {}, updateVersion: {}, update required: {}", info.first, info.second.currentVersion, info.second.updateVersion, info.second.updateRequired > 0 ? "yes" : "no");
-        }
-    } | PicoscopeTypes{};
+        std::println("Checked Picoscope: variant:{}, hw_version: {}, batch/serial: {}", variant, hwVersion, serial);
+    });
 
-    "streamingMode"_test = []<PicoscopeImplementationLike PSImpl>() {
+    forEachPicoscope("streamingMode", []<PicoscopeImplementationLike TPSImpl>() {
         constexpr float kSampleRate        = 1000.0f;
         constexpr auto  kStreamingDuration = 2s;
-        PSImpl          picoscope{};
-        expect(picoscope.openUnit("") == PICO_OK) << fatal;
-        const auto range = PicoscopeWrapper<PSImpl>::toRangeEnum(toAnalogChannelRange(5.0f).value()).value();
-        expect(picoscope.setChannel(PSImpl::kOutputs[0].second, true, PSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
+        TPSImpl         picoscope{};
+        expect(openUnitConfirmed(picoscope) == PICO_OK) << fatal;
+        const auto range = PicoscopeWrapper<TPSImpl>::toRangeEnum(toAnalogChannelRange(5.0f).value()).value();
+        expect(picoscope.setChannel(TPSImpl::kOutputs[0].second, true, TPSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
         std::array<int16_t, 4096> buffer{};
-        expect(picoscope.setDataBuffer(PSImpl::kOutputs[0].second, buffer.data(), buffer.size(), PSImpl::kRatioNone) == PICO_OK) << fatal;
+        expect(picoscope.setDataBuffer(TPSImpl::kOutputs[0].second, buffer.data(), buffer.size(), TPSImpl::kRatioNone) == PICO_OK) << fatal;
         auto timeInterval = static_cast<uint32_t>(1000.f / kSampleRate);
         expect(picoscope.runStreaming(                        //
                    &timeInterval,                             // in: desired interval, out: actual interval
@@ -84,7 +72,7 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
             std::size_t                                          samples  = 0UZ;
             std::size_t                                          nUpdates = 0UZ;
         } result;
-        auto streamingReadyCallback = static_cast<typename PSImpl::StreamingReadyType>([](int16_t /*handle*/, typename PSImpl::NSamplesType noOfSamples, uint32_t /*startIndex*/, int16_t /*overflow*/, uint32_t /*triggerAt*/, int16_t /*triggered*/, int16_t /*autoStop*/, void* vobj) {
+        auto streamingReadyCallback = static_cast<typename TPSImpl::StreamingReadyType>([](int16_t /*handle*/, typename TPSImpl::NSamplesType noOfSamples, uint32_t /*startIndex*/, int16_t /*overflow*/, uint32_t /*triggerAt*/, int16_t /*triggered*/, int16_t /*autoStop*/, void* vobj) {
             StreamingResult* lambdaResult = (static_cast<StreamingResult*>(vobj));
             if (!lambdaResult->firstUpdate) {
                 lambdaResult->firstUpdate = std::chrono::steady_clock::now();
@@ -105,8 +93,8 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
             if (!switchedRange && std::chrono::steady_clock::now() - start > kStreamingDuration / 2) {
                 switchedRange = true;
                 // Test that we can switch the range while streaming is in progress. Unfortunately, the effect is only observed the next time the acquisition is restarted
-                auto newRange = PicoscopeWrapper<PSImpl>::toRangeEnum(toAnalogChannelRange(0.1f).value()).value();
-                expect(picoscope.setChannel(PSImpl::kOutputs[0].second, true, PSImpl::convertToCoupling(Coupling::DC).value(), newRange, 0.0f) == PICO_OK) << fatal;
+                auto newRange = PicoscopeWrapper<TPSImpl>::toRangeEnum(toAnalogChannelRange(0.1f).value()).value();
+                expect(picoscope.setChannel(TPSImpl::kOutputs[0].second, true, TPSImpl::convertToCoupling(Coupling::DC).value(), newRange, 0.0f) == PICO_OK) << fatal;
                 std::println("picoscope switched channel range from +/-5V to +/-0.1V during streaming");
             }
             const PICO_STATUS streamingLatestValuesResult = picoscope.getStreamingLatestValues(streamingReadyCallback, &result);
@@ -119,17 +107,17 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         expect(picoscope.driverStop() == PICO_OK) << fatal;
         // optional: retrieve stored data
         expect(picoscope.closeUnit() == PICO_OK) << fatal;
-    } | PicoscopeTypes{};
+    });
 
-    "rapidBlockMode"_test = []<PicoscopeImplementationLike PSImpl> {
+    forEachPicoscope("rapidBlockMode", []<PicoscopeImplementationLike TPSImpl> {
         float              sampleRate = 1e3f;
         constexpr uint32_t kNSegments = 3;
         constexpr uint32_t kNChannels = 2;
-        PSImpl             picoscope{};
-        expect(picoscope.openUnit("") == PICO_OK) << fatal;
-        const auto range = PicoscopeWrapper<PSImpl>::toRangeEnum(toAnalogChannelRange(5.0f).value()).value();
-        expect(picoscope.setChannel(PSImpl::kOutputs[0].second, true, PSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
-        expect(picoscope.setChannel(PSImpl::kOutputs[0].second, true, PSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
+        TPSImpl            picoscope{};
+        expect(openUnitConfirmed(picoscope) == PICO_OK) << fatal;
+        const auto range = PicoscopeWrapper<TPSImpl>::toRangeEnum(toAnalogChannelRange(5.0f).value()).value();
+        expect(picoscope.setChannel(TPSImpl::kOutputs[0].second, true, TPSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
+        expect(picoscope.setChannel(TPSImpl::kOutputs[1].second, true, TPSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
         int32_t maxSamples;
         expect(picoscope.memorySegments(kNSegments, &maxSamples) == PICO_OK) << fatal;
         const TimebaseResult timebaseResult = picoscope.convertSampleRateToTimebase(sampleRate).value();
@@ -144,16 +132,16 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
             expect(eq(timeIntervalNs, 1e9f / timebaseResult.actualFreq));
             expect(gt(maxSamplesTimebase, kNoSamples));
         }
-        const bool analogTrigger = true || PSImpl::kNDigitalChannels == 0; // Change true to false to test the digital trigger.
+        const bool analogTrigger = true || TPSImpl::kNDigitalChannels == 0; // Change true to false to test the digital trigger.
         // Since this needs a state change to trigger, it needs some kind of signal generator e.g. `saft-clk-gen tr0 -n IO3 -f 100 0` to create a 100 Hz clock on IO3 of a timing card
         if (analogTrigger) {
             constexpr int16_t  kEnable        = true;
             constexpr int16_t  kThreshold     = 0;
             constexpr uint32_t kDelay         = 0;
             constexpr int16_t  kAutoTriggerMs = 50;
-            expect(picoscope.setSimpleTrigger(kEnable, PSImpl::kOutputs[0].second, kThreshold, PSImpl::convertToThresholdDirection(TriggerDirection::Rising).value(), kDelay, kAutoTriggerMs) == PICO_OK) << fatal;
+            expect(picoscope.setSimpleTrigger(kEnable, TPSImpl::kOutputs[0].second, kThreshold, TPSImpl::convertToThresholdDirection(TriggerDirection::Rising).value(), kDelay, kAutoTriggerMs) == PICO_OK) << fatal;
         } else { // digital
-            if constexpr (PSImpl::kNDigitalChannels > 0) {
+            if constexpr (TPSImpl::kNDigitalChannels > 0) {
                 expect(picoscope.setDigitalPorts(true, static_cast<std::int16_t>(1.5 * std::numeric_limits<std::int16_t>::max() / 5.0)) == PICO_OK) << fatal;
                 expect(picoscope.setTriggerDigitalPort(2U, TriggerDirection::Rising) == PICO_OK) << fatal;
             }
@@ -163,14 +151,16 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         for (uint32_t chanIdx = 0; chanIdx < kNChannels; chanIdx++) {
             for (uint32_t segmentIdx = 0; segmentIdx < kNSegments; segmentIdx++) {
                 auto bufferSize = static_cast<int32_t>(buffer[chanIdx][segmentIdx].size());
-                expect(picoscope.setDataBuffer(PSImpl::kOutputs[0].second, buffer[chanIdx][segmentIdx].data(), bufferSize, segmentIdx, PSImpl::kRatioNone) == PICO_OK) << fatal;
+                expect(picoscope.setDataBuffer(TPSImpl::kOutputs[chanIdx].second, buffer[chanIdx][segmentIdx].data(), bufferSize, segmentIdx, TPSImpl::kRatioNone) == PICO_OK) << fatal;
             }
         }
-        if constexpr (PSImpl::kNDigitalChannels > 0UZ) { // digital channels
-            for (uint32_t chanIdx = 0; chanIdx < 2; chanIdx++) {
-                for (uint32_t segmentIdx = 0; segmentIdx < kNSegments; segmentIdx++) {
-                    auto bufferSize = static_cast<int32_t>(buffer[kNChannels + chanIdx][segmentIdx].size());
-                    expect(picoscope.setDataBuffer(static_cast<typename PSImpl::ChannelType>(PSImpl::kDigiPort0 + chanIdx), buffer[kNChannels + chanIdx][segmentIdx].data(), bufferSize, segmentIdx, PSImpl::kRatioNone) == PICO_OK) << fatal;
+        if constexpr (TPSImpl::kNDigitalChannels > 0UZ) {
+            if (picoscopePresence<TPSImpl>().digitalPorts) { // digital channels, of a mixed-signal model
+                for (uint32_t chanIdx = 0; chanIdx < 2; chanIdx++) {
+                    for (uint32_t segmentIdx = 0; segmentIdx < kNSegments; segmentIdx++) {
+                        auto bufferSize = static_cast<int32_t>(buffer[kNChannels + chanIdx][segmentIdx].size());
+                        expect(picoscope.setDataBuffer(static_cast<typename TPSImpl::ChannelType>(TPSImpl::kDigiPort0 + chanIdx), buffer[kNChannels + chanIdx][segmentIdx].data(), bufferSize, segmentIdx, TPSImpl::kRatioNone) == PICO_OK) << fatal;
+                    }
                 }
             }
         }
@@ -178,12 +168,11 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         expect(picoscope.setNoOfCaptures(kNSegments) == PICO_OK) << fatal;
 
         std::atomic_size_t result;
-        auto               blockReadyCallback = static_cast<typename PSImpl::BlockReadyType>([](int16_t handle, PICO_STATUS status, void* param) {
+        auto               blockReadyCallback = static_cast<typename TPSImpl::BlockReadyType>([](int16_t handle, PICO_STATUS status, void* param) {
             expect(handle != -1);
             expect(status == PICO_OK) << [&]() { return std::format("Block ready callback failed with error code: {}", detail::statusToStringVerbose(status)); };
             std::println("Block ready, thread = {}", std::this_thread::get_id());
             static_cast<std::atomic_size_t*>(param)->fetch_add(1UZ);
-            // picoscope.getValues(...);
             // picoscope.getValuesTriggerTimeOffsetBulk64();
         });
         expect(picoscope.runBlock(kNPre, kNPost, timebaseResult.timebase, nullptr, 0, blockReadyCallback, &result) == PICO_OK) << fatal;
@@ -214,30 +203,30 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         expect(eq(noOfCapturesProcessed, kNSegments));
 
         // get trigger offsets
-        std::array<int64_t, kNSegments>                        times{};
-        std::array<typename PSImpl::TimeUnitsType, kNSegments> timeUnits{};
-        const PICO_STATUS                                      getTriggerOffsetsResult = picoscope.getValuesTriggerTimeOffsetBulk64(times.data(), timeUnits.data(), 0, kNSegments - 1);
+        std::array<int64_t, kNSegments>                         times{};
+        std::array<typename TPSImpl::TimeUnitsType, kNSegments> timeUnits{};
+        const PICO_STATUS                                       getTriggerOffsetsResult = picoscope.getValuesTriggerTimeOffsetBulk64(times.data(), timeUnits.data(), 0, kNSegments - 1);
         expect(getTriggerOffsetsResult == PICO_OK) << [&]() { return std::format("Failed to get trigger offsets from the scope: {}", detail::statusToStringVerbose(getTriggerOffsetsResult)); };
         std::println("time offsets: ", times);
         auto              noOfSamples    = static_cast<uint32_t>(kNPre + kNPost);
         int16_t           overflow       = 0;
-        const PICO_STATUS getValueResult = picoscope.getValuesBulk(&noOfSamples, 0U, kNSegments - 1, 1U, PSImpl::kRatioNone, &overflow);
+        const PICO_STATUS getValueResult = picoscope.getValuesBulk(&noOfSamples, 0U, kNSegments - 1, 1U, TPSImpl::kRatioNone, &overflow);
         expect(getValueResult == PICO_OK) << [&]() { return std::format("Failed to get Values from the scope: {}", detail::statusToStringVerbose(getValueResult)); };
         expect(eq(noOfSamples, static_cast<uint16_t>(kNPre + kNPost)));
         expect(eq(overflow, 0));
         expect(picoscope.driverStop() == PICO_OK) << fatal;
         expect(picoscope.closeUnit() == PICO_OK) << fatal;
-    } | PicoscopeTypes{};
+    });
 
-    "rapidBlockModeOverlapped"_test = []<PicoscopeImplementationLike PSImpl> {
+    forEachPicoscope("rapidBlockModeOverlapped", []<PicoscopeImplementationLike TPSImpl> {
         float              sampleRate = 1e4f;
         constexpr uint32_t kNSegments = 3;
         constexpr uint32_t kNChannels = 2;
-        PSImpl             picoscope{};
-        expect(picoscope.openUnit("") == PICO_OK) << fatal;
-        const auto range = PicoscopeWrapper<PSImpl>::toRangeEnum(toAnalogChannelRange(5.0f).value()).value();
-        expect(picoscope.setChannel(PSImpl::kOutputs[0].second, true, PSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
-        expect(picoscope.setChannel(PSImpl::kOutputs[1].second, true, PSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
+        TPSImpl            picoscope{};
+        expect(openUnitConfirmed(picoscope) == PICO_OK) << fatal;
+        const auto range = PicoscopeWrapper<TPSImpl>::toRangeEnum(toAnalogChannelRange(5.0f).value()).value();
+        expect(picoscope.setChannel(TPSImpl::kOutputs[0].second, true, TPSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
+        expect(picoscope.setChannel(TPSImpl::kOutputs[1].second, true, TPSImpl::convertToCoupling(Coupling::DC).value(), range, 0.0f) == PICO_OK) << fatal;
         int32_t maxSamples;
         expect(picoscope.memorySegments(kNSegments, &maxSamples) == PICO_OK) << fatal;
         const TimebaseResult timebaseResult = picoscope.convertSampleRateToTimebase(sampleRate).value();
@@ -256,28 +245,27 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         const int16_t  threshold     = 0;
         const uint32_t delay         = 0;
         const int16_t  autoTriggerMs = 10;
-        expect(picoscope.setSimpleTrigger(enable, PSImpl::kOutputs[0].second, threshold, PSImpl::convertToThresholdDirection(TriggerDirection::Rising).value(), delay, autoTriggerMs) == PICO_OK) << fatal;
+        expect(picoscope.setSimpleTrigger(enable, TPSImpl::kOutputs[0].second, threshold, TPSImpl::convertToThresholdDirection(TriggerDirection::Rising).value(), delay, autoTriggerMs) == PICO_OK) << fatal;
 
         std::array<std::array<std::array<int16_t, 4096>, kNSegments>, kNChannels> buffer{};
         for (uint32_t chanIdx = 0; chanIdx < kNChannels; chanIdx++) {
             for (uint32_t segmentIdx = 0; segmentIdx < kNSegments; segmentIdx++) {
                 auto bufferSize = static_cast<int32_t>(buffer[chanIdx][segmentIdx].size());
-                expect(picoscope.setDataBuffer(PSImpl::kOutputs[chanIdx].second, buffer[chanIdx][segmentIdx].data(), bufferSize, segmentIdx, PSImpl::kRatioNone) == PICO_OK) << fatal;
+                expect(picoscope.setDataBuffer(TPSImpl::kOutputs[chanIdx].second, buffer[chanIdx][segmentIdx].data(), bufferSize, segmentIdx, TPSImpl::kRatioNone) == PICO_OK) << fatal;
             }
         }
 
         expect(picoscope.setNoOfCaptures(kNSegments) == PICO_OK) << fatal;
 
         std::atomic_size_t              result;
-        auto                            blockReadyCallback = static_cast<typename PSImpl::BlockReadyType>([](int16_t /*handle*/, PICO_STATUS /*status*/, void* param) {
+        auto                            blockReadyCallback = static_cast<typename TPSImpl::BlockReadyType>([](int16_t /*handle*/, PICO_STATUS /*status*/, void* param) {
             std::println("Block ready, thread = {}", std::this_thread::get_id());
             static_cast<std::atomic_size_t*>(param)->fetch_add(1UZ);
-            // picoscope.getValues(...);
             // picoscope.getValuesTriggerTimeOffsetBulk64();
         });
         auto                            noOfSamples        = static_cast<uint32_t>(nPre + nPost);
         std::array<int16_t, kNChannels> overflow{};
-        PICO_STATUS                     getValueResult = picoscope.getValuesOverlappedBulk(0, &noOfSamples, 1U, PSImpl::kRatioNone, 0U, kNSegments - 1, overflow.data());
+        PICO_STATUS                     getValueResult = picoscope.getValuesOverlappedBulk(0, &noOfSamples, 1U, TPSImpl::kRatioNone, 0U, kNSegments - 1, overflow.data());
         expect(getValueResult == PICO_OK) << [&]() { return std::format("Failed to get Values from the scope: {}", fair::picoscope::detail::statusToStringVerbose(getValueResult)); };
         expect(picoscope.runBlock(nPre, nPost, timebaseResult.timebase, nullptr, 0, blockReadyCallback, &result) == PICO_OK) << fatal;
         expect(eq(noOfSamples, static_cast<uint16_t>(nPre + nPost)));
@@ -303,7 +291,7 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
             if (prematureStop && isArmed && start + 1500ms < std::chrono::steady_clock::now()) {
                 expect(picoscope.driverStop() == PICO_OK) << fatal;
                 isArmed                     = false;
-                PICO_STATUS getValueResult2 = picoscope.getValuesBulk(&noOfSamples, 0U, noOfCaptures - 1, 1U, PSImpl::kRatioNone, overflow.data()); // trigger transmission of all existing values
+                PICO_STATUS getValueResult2 = picoscope.getValuesBulk(&noOfSamples, 0U, noOfCaptures - 1, 1U, TPSImpl::kRatioNone, overflow.data()); // trigger transmission of all existing values
                 expect(getValueResult2 == PICO_OK) << [&]() { return std::format("Failed to get Values from the scope: {}", fair::picoscope::detail::statusToStringVerbose(getValueResult)); };
                 std::println("stopped the acquisition");
             }
@@ -316,9 +304,9 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         expect(eq(noOfCapturesProcessed, kNSegments));
 
         // get trigger offsets
-        std::array<int64_t, kNSegments>                        times{};
-        std::array<typename PSImpl::TimeUnitsType, kNSegments> timeUnits{};
-        PICO_STATUS                                            getTriggerOffsetsResult = picoscope.getValuesTriggerTimeOffsetBulk64(times.data(), timeUnits.data(), 0, kNSegments - 1);
+        std::array<int64_t, kNSegments>                         times{};
+        std::array<typename TPSImpl::TimeUnitsType, kNSegments> timeUnits{};
+        PICO_STATUS                                             getTriggerOffsetsResult = picoscope.getValuesTriggerTimeOffsetBulk64(times.data(), timeUnits.data(), 0, kNSegments - 1);
         expect(getTriggerOffsetsResult == PICO_OK) << fatal;
         std::println("time offsets: ", times);
         for (auto segmentOverflow : overflow) {
@@ -326,17 +314,18 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         }
         expect(picoscope.driverStop() == PICO_OK) << fatal;
         expect(picoscope.closeUnit() == PICO_OK) << fatal;
-    } | PicoscopeTypes{};
+    });
 
-    "picoscopeWrapperStreaming"_test = []<PicoscopeImplementationLike PSImpl> {
+    forEachPicoscope("picoscopeWrapperStreaming", []<PicoscopeImplementationLike TPSImpl> {
         using std::chrono::duration_cast;
-        using TClock                         = std::chrono::steady_clock;
-        constexpr float          kSampleRate = 2e4f;
-        const auto               duration    = 4s;
-        PicoscopeWrapper<PSImpl> picoscope{"", false};
+        using TClock                          = std::chrono::steady_clock;
+        constexpr float           kSampleRate = 2e4f;
+        const auto                duration    = 4s;
+        PicoscopeWrapper<TPSImpl> picoscope{"", false};
         picoscope.configureChannel(0UZ, ChannelConfig{true, AnalogChannelRange::ps5V, 0.0f, Coupling::DC});
         picoscope.configureChannel(1UZ, ChannelConfig{true, AnalogChannelRange::ps5V, 0.0f, Coupling::DC});
-        picoscope.startStreamingAcquisition(kSampleRate, PSImpl::kNDigitalChannels > 0UZ);
+        const bool digital = picoscopePresence<TPSImpl>().digitalPorts;
+        picoscope.startStreamingAcquisition(kSampleRate, digital);
         while (!picoscope.ready()) {
             picoscope.poll(); // wait for the picoscope to be initialised (takes some time)
         }
@@ -349,12 +338,12 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         } result;
         const auto start = TClock::now();
         while (TClock::now() - start < duration) {
-            picoscope.poll([&result](const std::span<std::span<const std::int16_t>>& values, std::int16_t overflow) {
+            picoscope.poll([&result, digital](const std::span<std::span<const std::int16_t>>& values, std::int16_t overflow) {
                 if (result.updates == 0UZ) {
                     result.start = TClock::now();
                 }
                 result.last = TClock::now();
-                expect(eq(values.size(), PSImpl::kNDigitalChannels > 0UZ ? 3UZ : 2UZ)); // two active channels + digital
+                expect(eq(values.size(), digital ? 3UZ : 2UZ)); // two active channels + digital
                 result.samples += values[0].size();
                 ++result.updates;
                 result.overflow |= overflow;
@@ -369,28 +358,28 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
         expect(eq(result.overflow, 0));
         expect(ge(result.updates, 10UZ));
         expect(approx(effectiveDuration, duration, 1s));
-        expect(picoscope.getDeviceInfo().model.starts_with(meta::type_name<PSImpl>().substr(26, 1))) << [&]() { return std::format("incorrect picoscope model {} for model: {}", picoscope.getDeviceInfo().model, meta::type_name<PSImpl>()); }; // assure that we've opened the correct model
-        expect(picoscope.getDeviceInfo().serial.contains('/')) << [&]() { return picoscope.getDeviceInfo().serial; };                                                                                                                            // all picoscope serial numbers contain a slash
+        expect(picoscope.getDeviceInfo().model.starts_with(meta::type_name<TPSImpl>().substr(26, 1))) << [&]() { return std::format("incorrect picoscope model {} for model: {}", picoscope.getDeviceInfo().model, meta::type_name<TPSImpl>()); }; // assure that we've opened the correct model
+        expect(picoscope.getDeviceInfo().serial.contains('/')) << [&]() { return picoscope.getDeviceInfo().serial; };                                                                                                                              // all picoscope serial numbers contain a slash
         expect(!picoscope.getDeviceInfo().hardwareVersion.empty());
-    } | PicoscopeTypes{};
+    });
 
-    "picoscopeWrapperTriggered"_test = []<PicoscopeImplementationLike PSImpl> {
+    forEachPicoscope("picoscopeWrapperTriggered", []<PicoscopeImplementationLike TPSImpl> {
         using std::chrono::duration_cast;
-        using TClock                                             = std::chrono::steady_clock;
-        constexpr float          kSampleRate                     = 1e4f; // 10 kHz
-        constexpr std::size_t    kNCaptures                      = 3;
-        constexpr std::size_t    kNPre                           = 500;
-        constexpr std::size_t    kNPast                          = 1500;
-        constexpr std::size_t    kNSamples                       = kNPre + kNPast;
-        constexpr auto           kExpectedDurationPerAcquisition = std::chrono::microseconds(static_cast<long>(static_cast<float>(kNSamples) / kSampleRate * 1e6f));
-        constexpr auto           kDuration                       = 5s;
-        std::size_t              expectedCaptures                = (kDuration / kExpectedDurationPerAcquisition);
-        PicoscopeWrapper<PSImpl> picoscope{"", false};
+        using TClock                                              = std::chrono::steady_clock;
+        constexpr float           kSampleRate                     = 1e4f; // 10 kHz
+        constexpr std::size_t     kNCaptures                      = 3;
+        constexpr std::size_t     kNPre                           = 500;
+        constexpr std::size_t     kNPast                          = 1500;
+        constexpr std::size_t     kNSamples                       = kNPre + kNPast;
+        constexpr auto            kExpectedDurationPerAcquisition = std::chrono::microseconds(static_cast<long>(static_cast<float>(kNSamples) / kSampleRate * 1e6f));
+        constexpr auto            kDuration                       = 5s;
+        std::size_t               expectedCaptures                = (kDuration / kExpectedDurationPerAcquisition);
+        PicoscopeWrapper<TPSImpl> picoscope{"", false};
         while (!picoscope.ready()) {
             picoscope.poll(); // wait for the picoscope to be initialised (takes some time)
         }
-        expect(picoscope.getDeviceInfo().model.starts_with(meta::type_name<PSImpl>().substr(26, 1))) << [&]() { return std::format("incorrect picoscope model {} for model: {}", picoscope.getDeviceInfo().model, meta::type_name<PSImpl>()); }; // assure that we've opened the correct model
-        expect(picoscope.getDeviceInfo().serial.contains('/')) << [&]() { return picoscope.getDeviceInfo().serial; };                                                                                                                            // all picoscope serial numbers contain a slash
+        expect(picoscope.getDeviceInfo().model.starts_with(meta::type_name<TPSImpl>().substr(26, 1))) << [&]() { return std::format("incorrect picoscope model {} for model: {}", picoscope.getDeviceInfo().model, meta::type_name<TPSImpl>()); }; // assure that we've opened the correct model
+        expect(picoscope.getDeviceInfo().serial.contains('/')) << [&]() { return picoscope.getDeviceInfo().serial; };                                                                                                                              // all picoscope serial numbers contain a slash
         expect(!picoscope.getDeviceInfo().hardwareVersion.empty());
 
         picoscope.configureChannel(0UZ, ChannelConfig{true, AnalogChannelRange::ps5V, 0.0f, Coupling::DC});
@@ -422,7 +411,7 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
             picoscope.stopAcquisition();
         }
 
-        if constexpr (PSImpl::kNDigitalChannels > 0UZ) { // test with a digital trigger if available
+        if (picoscopePresence<TPSImpl>().digitalPorts) { // test with a digital trigger if available
             constexpr auto kThreshold = static_cast<std::int16_t>(1.5 * std::numeric_limits<std::int16_t>::max() / 5.0);
             picoscope.configureTrigger(TriggerConfig{.source = 2U, .direction = TriggerDirection::Rising, .threshold = kThreshold, .delay = 0, .auto_trigger_ms = 0});
             std::atomic nTriggered{0UZ};
@@ -451,9 +440,9 @@ const boost::ut::suite<"PicoscopeAPITests"> _ = [] {
             expect(approx(result.nCaptures, (expectedCaptures - 3 * kNCaptures), 3 * kNCaptures));
             picoscope.stopAcquisition();
         }
-    } | PicoscopeTypes{};
+    });
 };
 
 } // namespace fair::picoscope::test
 
-int main() { /* tests are statically executed */ }
+int main() { return boost::ut::cfg<>.run({.report_errors = true}) ? 1 : 0; }

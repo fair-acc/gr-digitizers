@@ -1,6 +1,8 @@
 #include <boost/ut.hpp>
 #include <fair/timing/timing.hpp>
 
+#include "TimingTestHelper.hpp"
+
 using namespace std::string_literals;
 
 namespace fair::timing::test {
@@ -9,7 +11,7 @@ const boost::ut::suite TimingTests = [] {
     using namespace boost::ut;
     using namespace std::chrono_literals;
 
-    tag("timing-hardware") / "snoopAndPublish"_test = [] {
+    timingHardware() / "snoopAndPublish"_test = [] {
         Timing timing;
         auto   reader = timing.snooped.new_reader();
         timing.initialize();
@@ -35,6 +37,19 @@ const boost::ut::suite TimingTests = [] {
         expect(data.size() == 2_ul);
         expect(data[0].id() == 0x10);
         expect(data[1].param() == 0x12);
+    };
+
+    "a full event ring drops the newest event and counts it, the receiver's callback does not block"_test = [] {
+        Timing timing;
+        timing.simulate            = true;
+        auto              reader   = timing.snooped.new_reader(); // never read
+        const std::size_t capacity = timing.snooped.size();
+        timing.initialize();
+        for (std::size_t i = 0UZ; i <= capacity; ++i) {
+            timing.injectEvent(Timing::Event{2000, 0x10, i}, timing.currentTimeTAI());
+        }
+        expect(eq(reader.available(), capacity));
+        expect(eq(timing.nDroppedEvents.load(), 1UZ));
     };
 
     "TimingEvent"_test = [] {
@@ -72,4 +87,4 @@ const boost::ut::suite TimingTests = [] {
 
 } // namespace fair::timing::test
 
-int main() { /* tests are statically executed */ }
+int main() { return boost::ut::cfg<>.run({.report_errors = true}) ? 1 : 0; }
