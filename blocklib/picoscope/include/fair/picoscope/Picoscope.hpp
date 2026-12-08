@@ -209,6 +209,8 @@ struct Picoscope : gr::Block<Picoscope<T, TPSImpl>, PicoscopeOutputTypes::apply<
         std::vector<std::string>              channelIds{};  // `channel_ids` when fetched
         std::int64_t                          fetchedNs = 0; // host time the driver reported the captures complete
         float                                 sampleRate{};
+        std::size_t                           preSamples  = 0UZ;
+        std::size_t                           captureSize = 0UZ;
     };
 
     /// streaming: the samples held back for late timing tags, and the layout they were acquired with
@@ -774,7 +776,9 @@ public:
             const float sampleRate = applyActualSampleRate();                                                               // the acquisition may have started within this poll
             fetch.sampleRate       = sampleRate;
             if (fetch.edges.empty()) { // when the driver reported these captures complete; else now, before the wrapper arms the device again
-                fetch.fetchedNs = _picoscope->captureReadyNs().value_or(detail::nowNs());
+                fetch.fetchedNs   = _picoscope->captureReadyNs().value_or(detail::nowNs());
+                fetch.preSamples  = pre_samples;
+                fetch.captureSize = pre_samples + post_samples;
             }
             for (std::size_t channelIdx = 0; channelIdx < channel_ids.value.size(); channelIdx++) {
                 if (!written(channelIdx)) {
@@ -887,7 +891,7 @@ public:
     /// several captures) capture k on the k-th last event announcing an edge, when there are as many; tags in no capture are dropped
     void placeTimingEvents(HeldFetch& fetch, const WrittenOutputs& written) {
         const std::size_t             nCaptures   = fetch.edges.size();
-        const std::size_t             captureSize = pre_samples + post_samples;
+        const std::size_t             captureSize = fetch.captureSize;
         const double                  fs          = static_cast<double>(fetch.sampleRate);
         const auto                    wrTimeOf    = [](const gr::property_map& tag) { return tag.value_or<std::uint64_t>(gr::tag::kTriggerTime, 0U); };
         auto                          candidates  = std::ranges::partition(_rapidBlock.captureTags, [&](const gr::property_map& tag) { return static_cast<std::int64_t>(wrTimeOf(tag)) <= fetch.fetchedNs; }); // later ones wait for the next acquisition
@@ -912,7 +916,7 @@ public:
             for (std::size_t capture = 0UZ; capture < nCaptures; ++capture) {
                 captureStarts[capture] = static_cast<std::size_t>(std::llround(timingmatcher::HostTimeBase{.startNs = static_cast<std::int64_t>(triggers.front()), .sampleRate = fs}.indexOf(static_cast<std::int64_t>(triggers[capture]))));
             }
-            host = timingmatcher::HostTimeBase::withSampleAt(static_cast<std::int64_t>(triggers.front()), static_cast<double>(pre_samples), fs);
+            host = timingmatcher::HostTimeBase::withSampleAt(static_cast<std::int64_t>(triggers.front()), static_cast<double>(fetch.preSamples), fs);
         }
         const std::int64_t earliestNs = host.timeOf(static_cast<double>(captureStarts.front())) - _tagMatcher.timeout.count(); // older tags precede every capture
         std::erase_if(tags, [&](const gr::property_map& tag) { return static_cast<std::int64_t>(wrTimeOf(tag)) < earliestNs; });
