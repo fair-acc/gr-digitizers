@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <thread>
 
 using namespace std::string_literals;
 
@@ -147,7 +148,14 @@ void testRapidBlockBasic(std::size_t nCaptures, float sampleRate = 1234567.f, st
 
     scheduler::Simple sched{};
     std::ignore = sched.exchange(std::move(flowGraph));
+    std::jthread noCaptureHint([&triggerSource](std::stop_token stop) {
+        const std::string hint = triggerSource.empty() ? std::string{"without a trigger the device should capture at once"} : std::format("check that the trigger port {} is connected", triggerSource);
+        for (int waited = 10; !awaitCondition(std::chrono::seconds(10), [&stop] { return stop.stop_requested(); }); waited += 10) {
+            std::println("no capture after {} s, still waiting: {}", waited, hint);
+        }
+    });
     expect(sched.runAndWait().has_value());
+    noCaptureHint.request_stop();
 
     expect(eq(sinkA._nSamplesProduced, nCaptures)); // number of DataSets
     expect(eq(sinkA._samples.size(), nCaptures));   // number of DataSets
