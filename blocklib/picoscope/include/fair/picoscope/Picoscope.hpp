@@ -398,7 +398,8 @@ public:
             }
         }
 
-        constexpr std::array kAcquisitionSettings{"serial_number", "sample_rate", "pre_samples", "post_samples", "n_captures", "channel_ids", "channel_ranges", "channel_analog_offsets", "channel_couplings", "trigger_source", "trigger_threshold", "trigger_direction", "digital_port_enable", "signal_scales", "signal_offsets"};
+        constexpr std::array kAcquisitionSettings{"serial_number", "sample_rate", "channel_ids", "channel_ranges", "channel_analog_offsets", "channel_couplings", "trigger_source", "trigger_threshold", "trigger_direction", "digital_port_enable", "signal_scales", "signal_offsets"};
+        constexpr std::array kRapidBlockSettings{"pre_samples", "post_samples", "n_captures"};
         const bool           rateInUse = _picoscope && (sample_rate == _picoscope->actualSampleRate() || sample_rate == _reportedSampleRate);                                                         // put back by `applyActualSampleRate`, also once the acquisition stopped (`trigger_once`)
         if (const auto minHoldBack = static_cast<gr::Size_t>(std::min<std::uint64_t>(2ULL * matcher_timeout.value, std::numeric_limits<gr::Size_t>::max())); matcher_hold_back.value < minHoldBack) { // an edge is held while its event's window may still pair it
             gr::log::warning("{}: matcher_hold_back {} ns is below twice matcher_timeout ({} ns): {} ns is used", this->name.value, matcher_hold_back.value, matcher_timeout.value, minHoldBack);
@@ -407,7 +408,8 @@ public:
         if (std::ranges::any_of(std::array{"signal_names", "signal_units", "signal_quantities"}, changed)) {
             _signalInfoTagPublished.fill(false); // streaming: the next samples carry the signal info again (a DataSet reads them per capture)
         }
-        if (std::ranges::any_of(kAcquisitionSettings, [&](std::string_view key) { return changed(key) && !(rateInUse && key == "sample_rate"); })) {
+        const auto restarts = [&](std::string_view key) { return changed(key) && !(rateInUse && key == "sample_rate"); };
+        if (std::ranges::any_of(kAcquisitionSettings, restarts) || (acquisitionMode == AcquisitionMode::RapidBlock && std::ranges::any_of(kRapidBlockSettings, restarts))) {
             _acquisitionRestartPending = true; // also when stopping: `configureDevice` changed the layout the held samples have; `start()` clears it
         }
     }
