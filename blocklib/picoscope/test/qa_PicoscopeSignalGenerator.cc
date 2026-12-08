@@ -58,8 +58,9 @@ void runUntil(gr::Graph graph, const BulkTagSink<float>& sinkA, std::size_t nSam
     using namespace boost::ut;
     RunningGraph running;
     running.run(std::move(graph));
-    expect(awaitCondition(std::chrono::seconds(5), [&] { return sinkA._nSamplesProduced >= nSamples; })) << std::format("{} samples received", static_cast<std::size_t>(sinkA._nSamplesProduced));
+    const bool received = awaitCondition(std::chrono::seconds(5), [&] { return sinkA._nSamplesProduced >= nSamples; });
     running.stop();
+    expect(received) << std::format("{} samples received", static_cast<std::size_t>(sinkA._nSamplesProduced)) << fatal;
     check();
 }
 
