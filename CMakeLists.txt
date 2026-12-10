@@ -39,7 +39,7 @@ if(NOT gnuradio4_FOUND)
   FetchContent_Declare(
     gnuradio4
     GIT_REPOSITORY https://github.com/fair-acc/gnuradio4.git
-    GIT_TAG b3faf998569eeeda433056ec1bf02f5512f732c5 # main as of 2026-12-02
+    GIT_TAG 57897a72958b9abf57e9418ab42f93b5e1f86b39 # main as of 2026-12-10
     EXCLUDE_FROM_ALL)
   list(APPEND GR_DIGITIZER_FETCH_CONTENT_LIST gnuradio4)
 endif()
