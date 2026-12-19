@@ -1,0 +1,978 @@
+translation units parsed: 11 of 11
+translation units with parse errors (their figures are incomplete): 0
+(1) composition: how far a change can reach (includes, calls, ambient dependencies)
+composition
+  components: 21
+  include edges: 20
+    1 | blocklib/opencmw/CmwLightClient -> blocklib/opencmw/DirectoryLightClient | removing it alone lowers CCD by 2
+    1 | blocklib/opencmw/OpenCmwSource -> blocklib/opencmw/CmwLightClient | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/Picoscope -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/Picoscope -> blocklib/picoscope/TimingMatcher | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/Picoscope3000a -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/Picoscope4000a -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/Picoscope5000a -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/Picoscope6000 -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/PicoscopeAPI -> blocklib/picoscope/StatusMessages | removing it alone lowers CCD by 9
+    1 | blocklib/picoscope/PicoscopeSignalGenerator -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 2
+    1 | blocklib/picoscope/SimulatedPicoscope -> blocklib/picoscope/Picoscope3000a | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/SimulatedPicoscope -> blocklib/picoscope/Picoscope4000a | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/SimulatedPicoscope -> blocklib/picoscope/Picoscope5000a | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/SimulatedPicoscope -> blocklib/picoscope/Picoscope6000 | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/SimulatedPicoscope -> blocklib/picoscope/PicoscopeAPI | removing it alone lowers CCD by 0
+    1 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/Picoscope3000a | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/Picoscope4000a | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/Picoscope5000a | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/Picoscope6000 | removing it alone lowers CCD by 1
+    1 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/SettingsEditor | removing it alone lowers CCD by 1
+  components in a cycle: 0
+  CCD: 51 (the places behind it are the include edges)
+  NCCD: 0.66
+  widest reach (other components a component's #includes reach): blocklib/picoscope/picoscope-cli 7, blocklib/picoscope/SimulatedPicoscope 6, blocklib/picoscope/Picoscope 3
+  translation units under the source roots reaching each library (1 units): other 1, std 1, system 1
+locality
+  calls across components: 22.9 % (91 of 398 calls to own functions)
+    21 | blocklib/picoscope/Picoscope -> blocklib/picoscope/TimingMatcher | calls from the first component into the second
+    20 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/SettingsEditor | calls from the first component into the second
+    13 | blocklib/picoscope/Picoscope -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    8 | blocklib/picoscope/PicoscopeAPI -> blocklib/picoscope/StatusMessages | calls from the first component into the second
+    7 | blocklib/picoscope/Picoscope5000a -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    5 | blocklib/picoscope/Picoscope3000a -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    5 | blocklib/picoscope/Picoscope6000 -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    4 | blocklib/picoscope/Picoscope4000a -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    3 | blocklib/picoscope/picoscope-cli -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    2 | blocklib/opencmw/CmwLightClient -> blocklib/opencmw/DirectoryLightClient | calls from the first component into the second
+    2 | blocklib/picoscope/SimulatedPicoscope -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+    1 | blocklib/picoscope/PicoscopeSignalGenerator -> blocklib/picoscope/PicoscopeAPI | calls from the first component into the second
+  lone callees: 7 (one call site, in another component, no test)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::toAnalogChannelRangeValue(const AnalogChannelRange) <- blocklib/picoscope/picoscope-cli | line 85, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::toChannel(const std::string_view) <- blocklib/picoscope/Picoscope | line 110, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::SettingsEditor() <- blocklib/picoscope/picoscope-cli | line 34, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::getTerminalSize() <- blocklib/picoscope/picoscope-cli | line 182, 15 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::processInput(const char) <- blocklib/picoscope/picoscope-cli | line 57, 28 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::renderEditor() <- blocklib/picoscope/picoscope-cli | line 169, 12 lines
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::resetFit() <- blocklib/picoscope/Picoscope | line 129, 1 lines
+  unused functions: 256 (defined under the source roots, named by no own code, tests included)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightDataContext::acqStamp() | line 95, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightDataContext::cycleName() | line 93, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightDataContext::cycleStamp() | line 94, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightDataContext::data() | line 96, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightHeaderOptions::sessionBody() | line 49, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightRequestContext::data() | line 83, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::ContextAcqStamp(Args &&...) | line 100, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::ContextCycleStamp(Args &&...) | line 100, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::ContextData(Args &&...) | line 100, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::Message(Args &&...) | line 100, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::Type(Args &&...) | line 100, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::b(Args &&...) | line 101, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::c(Args &&...) | line 104, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::d(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::e(Args &&...) | line 101, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::f(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x(Args &&...) | line 104, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_0(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_1(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_2(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_3(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_4(Args &&...) | line 105, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_5(Args &&...) | line 105, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_6(Args &&...) | line 105, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_7(Args &&...) | line 102, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_8(Args &&...) | line 104, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp refl_impl::metadata::type_info__::member::remap::x_9(Args &&...) | line 103, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp refl_impl::metadata::type_info__::member::remap::domain(Args &&...) | line 34, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp refl_impl::metadata::type_info__::member::remap::endpoint(Args &&...) | line 34, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp refl_impl::metadata::type_info__::member::remap::location(Args &&...) | line 35, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp refl_impl::metadata::type_info__::member::remap::name(Args &&...) | line 35, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp refl_impl::metadata::type_info__::member::remap::resources(Args &&...) | line 37, 1 lines
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp refl_impl::metadata::type_info__::member::remap::server(Args &&...) | line 36, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::HeldSamples::consume(std::size_t) | line 43, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::HeldSamples::size() | line 37, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::HeldSamples::view() | line 38, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::captureTimestamps(uint32_t, uint32_t, std::span<std::uint64_t>) | line 176, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::changePowerSource(PICO_STATUS) | line 122, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::closeUnit() | line 120, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertTimeUnits(TimeUnits) | line 48, 11 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertToCoupling(Coupling) | line 70, 8 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertToThresholdDirection(TriggerDirection) | line 79, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::driverStop() | line 138, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::enumerateUnits(int16_t *, int8_t *, int16_t *) | line 232, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getNoOfCaptures(uint32_t *) | line 130, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getNoOfProcessedCaptures(uint32_t *) | line 132, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getStreamingLatestValues(StreamingReadyType, void *) | line 172, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getTimebase2(uint32_t, int32_t, float *, int32_t *, uint32_t) | line 99, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getUnitInfo(int8_t *, int16_t, int16_t *, PICO_INFO) | line 184, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getValuesBulk(uint32_t *, uint32_t, uint32_t, uint32_t, RatioModeType, int16_t *) | line 174, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getValuesOverlappedBulk(uint32_t, uint32_t *, uint32_t, RatioModeType, uint32_t, uint32_t, int16_t *) | line 178, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::getValuesTriggerTimeOffsetBulk64(int64_t *, TimeUnitsType *, uint32_t, uint32_t) | line 182, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::isReady(int16_t *) | line 180, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::maximumValue(int16_t *) | line 124, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::memorySegments(uint32_t, int32_t *) | line 126, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnit(const std::string &) | line 101, 8 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnitAsync(std::int16_t *, const std::string &) | line 110, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnitProgress(std::int16_t *, std::int16_t *) | line 118, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::runBlock(int32_t, int32_t, uint32_t, int32_t *, uint32_t, BlockReadyType, void *) | line 168, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::runStreaming(uint32_t *, TimeUnitsType, uint32_t, uint32_t, int16_t, uint32_t, RatioModeType, uint32_t) | line 170, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setChannel(ChannelType, int16_t, CouplingType, RangeType, float) | line 134, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setDigitalPorts(int16_t, int16_t) | line 186, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setNoOfCaptures(uint32_t) | line 128, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 148, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 140, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSimpleTrigger(int16_t, ChannelType, int16_t, ThresholdDirectionType, uint32_t, int16_t) | line 136, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setTriggerDigitalPort(uint, TriggerDirection) | line 196, 35 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::sigGenArbitraryMinMaxValues(int16_t *, int16_t *, uint32_t *, uint32_t *) | line 152, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::sigGenFrequencyToPhase(double, uint32_t, uint32_t *) | line 150, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::sigGenSoftwareControl(int16_t) | line 154, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::uncertainty() | line 90, 4 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::changePowerSource(PICO_STATUS) | line 129, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::closeUnit() | line 127, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertTimeUnits(TimeUnits) | line 58, 11 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertToCoupling(Coupling) | line 78, 8 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertToThresholdDirection(TriggerDirection) | line 87, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::driverStop() | line 145, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::enumerateUnits(int16_t *, int8_t *, int16_t *) | line 191, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getNoOfCaptures(uint32_t *) | line 137, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getNoOfProcessedCaptures(uint32_t *) | line 139, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getStreamingLatestValues(StreamingReadyType, void *) | line 179, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getTimebase2(uint32_t, int32_t, float *, int32_t *, uint32_t) | line 107, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getUnitInfo(int8_t *, int16_t, int16_t *, PICO_INFO) | line 189, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getValuesBulk(uint32_t *, uint32_t, uint32_t, uint32_t, RatioModeType, int16_t *) | line 181, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getValuesOverlappedBulk(uint32_t, uint32_t *, uint32_t, RatioModeType, uint32_t, uint32_t, int16_t *) | line 183, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::getValuesTriggerTimeOffsetBulk64(int64_t *, TimeUnitsType *, uint32_t, uint32_t) | line 187, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::isReady(int16_t *) | line 185, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::maximumValue(int16_t *) | line 131, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::memorySegments(uint32_t, int32_t *) | line 133, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnit(const std::string &) | line 109, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnitAsync(std::int16_t *, const std::string &) | line 117, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnitProgress(std::int16_t *, std::int16_t *) | line 125, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::runBlock(int32_t, int32_t, uint32_t, int32_t *, uint32_t, BlockReadyType, void *) | line 175, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::runStreaming(uint32_t *, TimeUnitsType, uint32_t, uint32_t, int16_t, uint32_t, RatioModeType, uint32_t) | line 177, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setChannel(ChannelType, int16_t, CouplingType, RangeType, float) | line 141, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setNoOfCaptures(uint32_t) | line 135, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 155, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 147, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSimpleTrigger(int16_t, ChannelType, int16_t, ThresholdDirectionType, uint32_t, int16_t) | line 143, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::sigGenArbitraryMinMaxValues(int16_t *, int16_t *, uint32_t *, uint32_t *) | line 159, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::sigGenFrequencyToPhase(double, uint32_t, uint32_t *) | line 157, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::sigGenSoftwareControl(int16_t) | line 161, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::uncertainty() | line 98, 4 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::captureTimestamps(uint32_t, uint32_t, std::span<std::uint64_t>) | line 197, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::changePowerSource(PICO_STATUS) | line 143, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::closeUnit() | line 141, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertSampleRateToTimebase(const float) | line 85, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertTimeUnits(TimeUnits) | line 58, 11 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertToCoupling(Coupling) | line 93, 8 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertToThresholdDirection(TriggerDirection) | line 102, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::driverStop() | line 159, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::enumerateUnits(int16_t *, int8_t *, int16_t *) | line 251, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getNoOfCaptures(uint32_t *) | line 151, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getNoOfProcessedCaptures(uint32_t *) | line 153, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getStreamingLatestValues(StreamingReadyType, void *) | line 193, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getTimebase2(uint32_t, int32_t, float *, int32_t *, uint32_t) | line 121, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getUnitInfo(int8_t *, int16_t, int16_t *, PICO_INFO) | line 205, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getValuesBulk(uint32_t *, uint32_t, uint32_t, uint32_t, RatioModeType, int16_t *) | line 195, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getValuesOverlappedBulk(uint32_t, uint32_t *, uint32_t, RatioModeType, uint32_t, uint32_t, int16_t *) | line 199, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::getValuesTriggerTimeOffsetBulk64(int64_t *, TimeUnitsType *, uint32_t, uint32_t) | line 203, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::isReady(int16_t *) | line 201, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::maximumValue(int16_t *) | line 145, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::memorySegments(uint32_t, int32_t *) | line 147, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnit(const std::string &) | line 123, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnitAsync(std::int16_t *, const std::string &) | line 131, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnitProgress(std::int16_t *, std::int16_t *) | line 139, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::runBlock(int32_t, int32_t, uint32_t, int32_t *, uint32_t, BlockReadyType, void *) | line 189, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::runStreaming(uint32_t *, TimeUnitsType, uint32_t, uint32_t, int16_t, uint32_t, RatioModeType, uint32_t) | line 191, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setChannel(ChannelType, int16_t, CouplingType, RangeType, float) | line 155, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setDigitalPorts(int16_t, int16_t) | line 211, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setNoOfCaptures(uint32_t) | line 149, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 169, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 161, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSimpleTrigger(int16_t, ChannelType, int16_t, ThresholdDirectionType, uint32_t, int16_t) | line 157, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setTriggerDigitalPort(uint, TriggerDirection) | line 221, 29 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::sigGenArbitraryMinMaxValues(int16_t *, int16_t *, uint32_t *, uint32_t *) | line 173, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::sigGenFrequencyToPhase(double, uint32_t, uint32_t *) | line 171, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::sigGenSoftwareControl(int16_t) | line 175, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::uncertainty() | line 113, 3 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::captureTimestamps(uint32_t, uint32_t, std::span<std::uint64_t>) | line 200, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::changePowerSource(PICO_STATUS) | line 133, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::closeUnit() | line 131, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertTimeUnits(TimeUnits) | line 55, 11 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertToCoupling(Coupling) | line 73, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertToThresholdDirection(TriggerDirection) | line 84, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::driverStop() | line 158, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::enumerateUnits(int16_t *, int8_t *, int16_t *) | line 210, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getNoOfCaptures(uint32_t *) | line 150, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getNoOfProcessedCaptures(uint32_t *) | line 152, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getStreamingLatestValues(StreamingReadyType, void *) | line 196, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getTimebase2(uint32_t, int32_t, float *, int32_t *, uint32_t) | line 104, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getUnitInfo(int8_t *, int16_t, int16_t *, PICO_INFO) | line 208, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getValuesBulk(uint32_t *, uint32_t, uint32_t, uint32_t, RatioModeType, int16_t *) | line 198, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getValuesOverlappedBulk(uint32_t, uint32_t *, uint32_t, RatioModeType, uint32_t, uint32_t, int16_t *) | line 202, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::getValuesTriggerTimeOffsetBulk64(int64_t *, TimeUnitsType *, uint32_t, uint32_t) | line 206, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::isReady(int16_t *) | line 204, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::maximumValue(int16_t *) | line 135, 4 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::memorySegments(uint32_t, int32_t *) | line 140, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnit(const std::string &) | line 112, 8 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnitAsync(std::int16_t *, const std::string &) | line 121, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnitProgress(std::int16_t *, std::int16_t *) | line 129, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::runBlock(int32_t, int32_t, uint32_t, int32_t *, uint32_t, BlockReadyType, void *) | line 188, 3 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::runStreaming(uint32_t *, TimeUnitsType, uint32_t, uint32_t, int16_t, uint32_t, RatioModeType, uint32_t) | line 192, 3 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setChannel(ChannelType, int16_t, CouplingType, RangeType, float) | line 154, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setNoOfCaptures(uint32_t) | line 148, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 168, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 160, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSimpleTrigger(int16_t, ChannelType, int16_t, ThresholdDirectionType, uint32_t, int16_t) | line 156, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::sigGenArbitraryMinMaxValues(int16_t *, int16_t *, uint32_t *, uint32_t *) | line 172, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::sigGenFrequencyToPhase(double, uint32_t, uint32_t *) | line 170, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::sigGenSoftwareControl(int16_t) | line 174, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::uncertainty() | line 95, 4 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::applyPendingGenerator() | line 372, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::heldByAnother(std::string_view) | line 380, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::pollOpen() | line 382, 37 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::poll(const THandler &) | line 542, 50 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::stop() | line 593, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::poll(const THandler &) | line 713, 99 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::stop() | line 813, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::actualSampleRate() | line 1278, 11 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::captureReadyNs() | line 1275, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::captureTimestamps() | line 1272, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureTrigger(TriggerConfig) | line 1313, 4 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::getChannelConfig(std::size_t) | line 1304, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::getChannelIds() | line 1297, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::getLastError() | line 1290, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::getTriggerConfig() | line 1311, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::maxValue() | line 1268, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::poll(const THandler &) | line 1182, 72 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::restartAcquisition() | line 1265, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::retriesExhausted() | line 1178, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::stopAcquisition() | line 1159, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::streamingFifoSamples() | line 1262, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::takeSamplesLostToPauses() | line 1258, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitRegistry::findOrOpen(std::string_view) | line 437, 18 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::captureTimestamps(std::uint32_t, std::uint32_t, std::span<std::uint64_t>) | line 716, 13 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::changePowerSource(PICO_STATUS) | line 445, 3 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::closeUnit() | line 435, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::convertSampleRateToTimebase(float) | line 757, 1 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::driverStop() | line 565, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::enumerateUnits(std::int16_t *, std::int8_t *, std::int16_t *) | line 338, 16 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getNoOfCaptures(std::uint32_t *) | line 496, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getNoOfProcessedCaptures(std::uint32_t *) | line 503, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getStreamingLatestValues(StreamingReadyType, void *) | line 600, 52 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getUnitInfo(std::int8_t *, std::int16_t, std::int16_t *, PICO_INFO) | line 449, 18 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getValuesBulk(std::uint32_t *, std::uint32_t, std::uint32_t, std::uint32_t, RatioModeType, std::int16_t *) | line 730, 25 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::isReady(std::int16_t *) | line 692, 21 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::maximumValue(std::int16_t *) | line 468, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::memorySegments(std::uint32_t, std::int32_t *) | line 475, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnit(const std::string &) | line 355, 12 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnitAsync(std::int16_t *, const std::string &) | line 368, 11 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnitProgress(std::int16_t *, std::int16_t *) | line 380, 15 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runBlock(std::int32_t, std::int32_t, std::uint32_t, std::int32_t *, std::uint32_t, BlockReadyType, void *) | line 653, 38 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runStreaming(std::uint32_t *, TimeUnitsType, std::uint32_t, std::uint32_t, std::int16_t, std::uint32_t, RatioModeType, std::uint32_t) | line 573, 26 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setChannel(ChannelType, std::int16_t, CouplingType, RangeType, float) | line 510, 12 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setDigitalPorts(std::int16_t, std::int16_t) | line 544, 10 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setNoOfCaptures(std::uint32_t) | line 486, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSigGenArbitrary(std::int32_t, std::uint32_t, std::uint32_t, std::span<std::int16_t>, std::uint32_t, SigGenTrigger) | line 403, 7 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSigGenBuiltIn(std::int32_t, std::uint32_t, SignalType, double, std::uint32_t, SigGenTrigger) | line 396, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSimpleTrigger(std::int16_t, ChannelType, std::int16_t, ThresholdDirectionType, std::uint32_t, std::int16_t) | line 537, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setTriggerDigitalPort(unsigned int, TriggerDirection) | line 555, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::sigGenArbitraryMinMaxValues(std::int16_t *, std::int16_t *, std::uint32_t *, std::uint32_t *) | line 418, 9 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::sigGenFrequencyToPhase(double, std::uint32_t, std::uint32_t *) | line 411, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::sigGenSoftwareControl(std::int16_t) | line 428, 6 lines
+    1 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp std::__1::formatter::parse(std::format_parse_context &) | line 12, 1 lines
+ambient reach (sources; write-only logging excluded; indirect calls not resolved, so a lower bound)
+  functions without ambient reach: 89.8 % (483 of 538; the places are the 55 that reach something)
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::start() | line 51: environment, global
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::stop() | line 95: environment, global
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::getGloablClientContext() | line 26: environment, global (directly: clientContext, zctx)
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::initGlobalClientContext(::opencmw::zmq::Context &) | line 13: environment (directly: getenv)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::connect(detail::Connection &) | line 305: global
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::handleMessage(mdp::Message &, detail::Connection &) | line 547: clock, global (directly: now)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::handleServerReply(mdp::Message &, detail::Connection &, const auto) | line 402: clock (directly: now)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::housekeeping(const timePoint &) | line 609: clock, global, io
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::receive(mdp::Message &) | line 584: clock, global
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::CmwLightClientCtx(const zmq::Context &, std::string, const TimeUnit, std::string) | line 778: clock
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::poll(const std::stop_token &) | line 882: clock (directly: now)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::createClientId() | line 180: clock, global (directly: now, program_invocation_short_name)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::createClientInfo() | line 161: clock, global (directly: now, program_invocation_short_name)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::getIdentity() | line 141: global (directly: channelIdGenerator, connectionIdGenerator)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::sendConnectRequest(Connection &) | line 263: clock, global
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::lookup(const std::string_view, const bool) | line 60: io
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::triggerRequest(std::string_view) | line 215: io (directly: Body, PostCallback, Url, map)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::~DirectoryLightClient() | line 58: io (directly: GetInstance, Stop)
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireRapidBlock(gr::InputSpanLike auto &, std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &) | line 730: clock
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireStreaming(gr::InputSpanLike auto &, std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &) | line 484: clock
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquisitionLoop() | line 418: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::start() | line 319: clock
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::libraryMutex() | line 338: global (directly: familyMutex)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::poll(const THandler &) | line 542: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::start() | line 603: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::poll(const THandler &) | line 713: clock, global
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::start() | line 824: clock, global (directly: redirector)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::handleError(const Error &) | line 1167: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::poll(const THandler &) | line 1182: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitRegistry::findOrOpen(std::string_view) | line 437: global
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitRegistry::mutex() | line 427: global (directly: registryMutex)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitRegistry::units() | line 431: global (directly: held)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::nowNs() | line 267: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::generatorLoop() | line 126: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::start() | line 93: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::completedCaptures(const SimulatedDevice &) | line 821: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::device() | line 769: global
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::enumerateUnits(std::int16_t *, std::int8_t *, std::int16_t *) | line 338: global
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getNoOfCaptures(std::uint32_t *) | line 496: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getNoOfProcessedCaptures(std::uint32_t *) | line 503: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getStreamingLatestValues(StreamingReadyType, void *) | line 600: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::isReady(std::int16_t *) | line 692: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::libraryCallsInFlight() | line 333: global (directly: inFlight)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::libraryOverlaps() | line 328: global (directly: overlaps)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::onDevice(std::string_view, TBody &&) | line 780: global
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runBlock(std::int32_t, std::int32_t, std::uint32_t, std::int32_t *, std::uint32_t, BlockReadyType, void *) | line 653: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runStreaming(std::uint32_t *, TimeUnitsType, std::uint32_t, std::uint32_t, std::int16_t, std::uint32_t, RatioModeType, std::uint32_t) | line 573: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::secondsSinceEpoch(const SimulatedDevice::State &) | line 893: clock (directly: now)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::sigGenSoftwareControl(std::int16_t) | line 428: clock
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::detail::SimulatedDevices::devices() | line 276: global (directly: bySerial)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::detail::SimulatedDevices::findOrCreate(std::string_view) | line 282: global
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::detail::SimulatedDevices::mutex() | line 272: global (directly: devicesMutex)
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::simulatedDevice(std::string_view) | line 295: global
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::unusedSimulatedSerial() | line 301: global
+    1 | blocklib/picoscope/src/picoscope-cli.cpp main() | line 119: clock (directly: now)
+  functions reaching each: clock 32, environment 4, global 27, io 4
+  core functions with ambient reach: 0
+(2) cognitive complexity: how much a reader must hold
+complexity (sources; code-metrics.sh --cognitive)
+  cognitive complexity: 2098 (260 functions scored)
+    166 | blocklib/picoscope/src/picoscope-cli.cpp main() | line 119
+    119 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireStreaming(gr::InputSpanLike auto &, std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &) | line 484
+    109 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::housekeeping(const timePoint &) | line 609
+    80 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::start() | line 824
+    78 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireRapidBlock(gr::InputSpanLike auto &, std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &) | line 730
+    62 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::poll(const THandler &) | line 713
+    58 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::renderSetting(std::pair<int, int>, int, T &, std::string_view) | line 87
+    46 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::start() | line 603
+    42 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::setTrigger(TriggerConfig) | line 978
+    39 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::configureDevice() | line 989
+    34 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getStreamingLatestValues(StreamingReadyType, void *) | line 600
+    33 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::poll(const THandler &) | line 1182
+    32 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::urlDecode(std::string_view) | line 83
+    29 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::pollOpen() | line 382
+    27 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::ExtractFromMap::processBulk(gr::InputSpanLike auto &, gr::OutputSpanLike auto &) | line 129
+    27 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::poll(const std::stop_token &) | line 882
+    26 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::settingsChanged(const gr::property_map &, const gr::property_map &) | line 361
+    24 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getValuesBulk(std::uint32_t *, std::uint32_t, std::uint32_t, std::uint32_t, RatioModeType, std::int16_t *) | line 730
+    24 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::generatorVolts(const SimulatedGenerator &, double) | line 81
+    21 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::poll(const THandler &) | line 542
+    20 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::placeTimingEvents(HeldFetch &, const WrittenOutputs &) | line 894
+    20 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureDigitalPorts(const bool) | line 1045
+    18 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::applyArmTags(gr::InputSpanLike auto &) | line 849
+    18 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::place(const Pending &, const SampleRange &, const HostTimeBase &, MatcherResult &) | line 212
+    17 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::benchTriggerTime(const SimulatedDevice &, double) | line 898
+    16 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::handleMessage(mdp::Message &, detail::Connection &) | line 547
+    16 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::parseEndpoint(std::string_view) | line 151
+    16 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::configure() | line 218
+    15 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::start() | line 51
+    15 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::receive(mdp::Message &) | line 584
+    15 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::handleRequests() | line 849
+    15 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::findEdges(TValues &&, float, float, bool, std::optional<bool> &) | line 56
+    15 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::drive() | line 177
+    14 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireOnce() | line 456
+    14 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::match(std::span<const gr::property_map>, std::span<const std::size_t>, const SampleRange &, const HostTimeBase &) | line 132
+    13 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::handleServerReply(mdp::Message &, detail::Connection &, const auto) | line 402
+    11 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::request(Command) | line 807
+    11 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::generatorLoop() | line 126
+    11 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runBlock(std::int32_t, std::int32_t, std::uint32_t, std::int32_t *, std::uint32_t, BlockReadyType, void *) | line 653
+    11 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runStreaming(std::uint32_t *, TimeUnitsType, std::uint32_t, std::uint32_t, std::int16_t, std::uint32_t, RatioModeType, std::uint32_t) | line 573
+    10 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::start() | line 319
+    9 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::triggerRequest(std::string_view) | line 215
+    9 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::startAcquisition() | line 951
+    9 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::setChannel(const std::size_t, ChannelConfig) | line 953
+    9 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getUnitInfo(std::int8_t *, std::int16_t, std::int16_t *, PICO_INFO) | line 449
+    9 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::sampleValue(const SimulatedDevice &, int, std::uint64_t, std::uint64_t, double) | line 849
+    9 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::benchVolts(std::size_t, std::size_t, double) | line 41
+    8 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::processInput(const char) | line 57
+    8 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::isReady(std::int16_t *) | line 692
+    7 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::lookup(const std::string_view, const bool) | line 60
+    7 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::checkDeviceBacklog(std::int64_t) | line 700
+    7 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::fillCaptureAxis(std::span<TSample>, std::size_t, float) | line 87
+    7 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitRegistry::findOrOpen(std::string_view) | line 437
+    7 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::convertSampleRateToTimeInterval(const float) | line 177
+    7 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::renderEditor() | line 169
+    7 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setGenerator(std::string_view, SimulatedGenerator) | line 803
+    6 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::parseEndpointString(std::string_view, std::string_view) | line 121
+    6 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquisitionLoop() | line 418
+    6 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::disableChannelsNotAcquired() | line 1099
+    6 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitHold::release() | line 489
+    6 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::nearestTimebase(const TimebaseLayout &, float) | line 147
+    6 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::captureTimestamps(std::uint32_t, std::uint32_t, std::span<std::uint64_t>) | line 716
+    5 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::processBulk(gr::OutputSpanLike auto &) | line 103
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::backlogAction(double, std::optional<double>) | line 107
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setDigitalPorts(int16_t, int16_t) | line 186
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setDigitalPorts(int16_t, int16_t) | line 211
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setTriggerDigitalPort(uint, TriggerDirection) | line 221
+    5 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::callHandler(const THandler &, TArgs &&...) | line 507
+    5 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::toArbitraryWaveform(std::span<const float>, float, float, std::int16_t, std::int16_t) | line 38
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::benchCounts(const SimulatedDevice &, int, double) | line 864
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::enumerateUnits(std::int16_t *, std::int8_t *, std::int16_t *) | line 338
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::onDevice(std::string_view, TBody &&) | line 780
+    4 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::percentEncode(const std::string_view &) | line 148
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::applyActualSampleRate() | line 1081
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::findAnalogTriggers(std::size_t, std::span<TSample>, std::optional<bool> &) | line 1213
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::publishWritten(std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &, std::size_t) | line 449
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setTriggerDigitalPort(uint, TriggerDirection) | line 196
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::acquires(const SimulatedDevice &, int) | line 833
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnitProgress(std::int16_t *, std::int16_t *) | line 380
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setChannel(ChannelType, std::int16_t, CouplingType, RangeType, float) | line 510
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setDataBuffer(ChannelType, std::int16_t *, std::int32_t, std::uint32_t, RatioModeType) | line 525
+    4 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::addPair(Pair) | line 197
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::connect(detail::Connection &) | line 305
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::parseNameserverReply(const std::string &) | line 202
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::ChannelConversion::to(std::int16_t) | line 187
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::findDigitalTriggers(uint, std::span<std::uint16_t>, std::optional<bool> &) | line 1224
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::parseDigitalTriggerSource(std::string_view) | line 124
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertToCoupling(Coupling) | line 73
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::stop() | line 593
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::stop() | line 813
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::actualSampleRate() | line 1278
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::takeNewestWaveform() | line 153
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::completedCaptures(const SimulatedDevice &) | line 821
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnit(const std::string &) | line 355
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnitAsync(std::int16_t *, const std::string &) | line 368
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setNoOfCaptures(std::uint32_t) | line 486
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::unusedSimulatedSerial() | line 301
+    3 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::store(const Pending &, double, double, bool, std::size_t, MatcherResult &) | line 271
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::findConnection(const URI<> &) | line 322
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::getClient(const URI<> &) | line 788
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::sendCmd(const URI<> &, mdp::Command, const std::size_t, IoBuffer) | line 835
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::createClientId() | line 180
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::createClientInfo() | line 161
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::getHostName() | line 129
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::channelToTagMap(std::size_t, float) | line 1144
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::getChannelSetting(const std::vector<P> &, std::size_t, const std::type_identity_t<P> &) | line 1137
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertToCoupling(Coupling) | line 70
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnit(const std::string &) | line 101
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnitAsync(std::int16_t *, const std::string &) | line 110
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 140
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertToCoupling(Coupling) | line 78
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnit(const std::string &) | line 109
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnitAsync(std::int16_t *, const std::string &) | line 117
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 147
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertToCoupling(Coupling) | line 93
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnit(const std::string &) | line 123
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnitAsync(std::int16_t *, const std::string &) | line 131
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 161
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnit(const std::string &) | line 112
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnitAsync(std::int16_t *, const std::string &) | line 121
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 160
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::disableTrigger() | line 1110
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::captureTimestamps(PICO_STATUS (*)(std::int16_t, TInfo *, std::uint32_t, std::uint32_t), std::int16_t, std::uint32_t, std::uint32_t, std::span<std::uint64_t>) | line 203
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::supportedRange(float) | line 274
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::leaveAtZeroVolts(PicoscopeUnit<TPSImpl> &) | line 62
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::settingsChanged(const gr::property_map &, const gr::property_map &) | line 115
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedDevice::recordCall(std::string_view) | line 259
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::memorySegments(std::uint32_t, std::int32_t *) | line 475
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openTimebaseLayout() | line 882
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setDigitalPorts(std::int16_t, std::int16_t) | line 544
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSigGenArbitrary(std::int32_t, std::uint32_t, std::uint32_t, std::span<std::int16_t>, std::uint32_t, SigGenTrigger) | line 403
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setTriggerDigitalPort(unsigned int, TriggerDirection) | line 555
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::stop() | line 95
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::initGlobalClientContext(::opencmw::zmq::Context &) | line 13
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::housekeeping(const timePoint) | line 914
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::send(const zmq::Socket &, const int, std::string_view, auto &&) | line 243
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::parseEndpointLong(std::string_view) | line 141
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::WrittenOutputs::operator()(std::size_t) | line 444
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::consumeTiming(gr::InputSpanLike auto &, auto &&) | line 879
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::createDatasetDigital(std::size_t) | line 1195
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::findChannelIdx(const ChannelName) | line 1107
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::reportDriverError(const Error &) | line 1098
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::stop() | line 347
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::work(std::size_t, gr::device::DeviceContext &) | line 354
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::HeldSamples::consume(std::size_t) | line 43
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::digitalWord(std::int16_t, bool) | line 121
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertTimeUnits(TimeUnits) | line 48
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertToThresholdDirection(TriggerDirection) | line 79
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 148
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertTimeUnits(TimeUnits) | line 58
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertToThresholdDirection(TriggerDirection) | line 87
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 155
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertSampleRateToTimebase(const float) | line 85
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertTimeUnits(TimeUnits) | line 58
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertToThresholdDirection(TriggerDirection) | line 102
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 169
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::timebaseLayout(DeviceResolutionType) | line 74
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertTimeUnits(TimeUnits) | line 55
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertToThresholdDirection(TriggerDirection) | line 84
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 168
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::Error::getDescription() | line 56
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::Error::getError() | line 55
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::GeneratorSetting::applyTo(TDriver &) | line 330
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::applyPendingGenerator() | line 372
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::heldByAnother(std::string_view) | line 380
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::ready() | line 368
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::~PicoscopeUnit<TPSImpl>() | line 360
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureChannel(std::size_t, ChannelConfig) | line 1306
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureTrigger(TriggerConfig) | line 1313
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::handleError(const Error &) | line 1167
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::refreshMaxValue() | line 1074
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::restartContext(TContext &) | line 1082
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::stopAcquisition() | line 1159
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::stopContext(TContext &) | line 1092
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::toChannelEnum(ChannelName) | line 1122
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::toRangeEnum(AnalogChannelRange) | line 1129
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::~PicoscopeWrapper<TPSImpl>() | line 1138
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitHold::operator=(UnitHold<TPSImpl> &&) | line 477
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::convertTimeIntervalToSampleRate(const TimeInterval) | line 189
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::timeUnitFactor(const TimeUnits) | line 170
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::timebaseInterval(const TimebaseLayout &, std::uint32_t) | line 141
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::toWaveType(const std::array<std::pair<SignalType, TWaveType>, N> &, const SignalType) | line 193
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::toAnalogChannelRange(const float) | line 79
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::toAnalogChannelRangeValue(const AnalogChannelRange) | line 85
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::consumeMatchingTags() | line 167
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::work(std::size_t, gr::device::DeviceContext &) | line 108
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedDevice::callCount(std::string_view) | line 252
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::device() | line 769
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::enabledOnDevice(const SimulatedDevice &, int) | line 843
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::rangeInVolts(std::optional<int>) | line 876
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::secondsPerUnit(TimeUnitsType) | line 771
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSigGenBuiltIn(std::int32_t, std::uint32_t, SignalType, double, std::uint32_t, SigGenTrigger) | line 396
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::detail::SimulatedDevices::findOrCreate(std::string_view) | line 282
+    1 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp fair::picoscope::detail::statusToString(PICO_STATUS) | line 19
+    1 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp fair::picoscope::detail::statusToStringVerbose(PICO_STATUS) | line 221
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::StreamStartEstimate::update(std::int64_t, std::uint64_t, double) | line 301
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::slope() | line 184
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::heldBackEnd(std::int64_t, std::int64_t, const HostTimeBase &, std::size_t, std::size_t) | line 310
+  highest: main 166, acquireStreaming 119, housekeeping 109, start 80, acquireRapidBlock 78
+  split-invariant complexity: 2439 (60 single-use callees folded in at their call depth)
+    192 | blocklib/picoscope/src/picoscope-cli.cpp main() | line 119, 166 before folding
+    129 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireRapidBlock(gr::InputSpanLike auto &, std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &) | line 730, 78 before folding
+    126 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::acquireStreaming(gr::InputSpanLike auto &, std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &) | line 484, 119 before folding
+    113 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::poll(const THandler &) | line 1182, 33 before folding
+    112 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::poll(const THandler &) | line 542, 21 before folding
+    109 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::housekeeping(const timePoint &) | line 609, 109 before folding
+    105 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::parseNameserverReply(const std::string &) | line 202, 3 before folding
+    93 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::receive(mdp::Message &) | line 584, 15 before folding
+    80 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::start() | line 824, 80 before folding
+    68 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::CmwLightClientCtx(const zmq::Context &, std::string, const TimeUnit, std::string) | line 778, 0 before folding
+    62 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::poll(const THandler &) | line 713, 62 before folding
+    60 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::start() | line 319, 10 before folding
+    58 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::renderSetting(std::pair<int, int>, int, T &, std::string_view) | line 87, 58 before folding
+    49 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runBlock(std::int32_t, std::int32_t, std::uint32_t, std::int32_t *, std::uint32_t, BlockReadyType, void *) | line 653, 11 before folding
+    47 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::drive() | line 177, 15 before folding
+    45 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::configureDevice() | line 989, 39 before folding
+    43 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::match(std::span<const gr::property_map>, std::span<const std::size_t>, const SampleRange &, const HostTimeBase &) | line 132, 14 before folding
+    40 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::benchCounts(const SimulatedDevice &, int, double) | line 864, 5 before folding
+    34 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getStreamingLatestValues(StreamingReadyType, void *) | line 600, 34 before folding
+    30 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::pollOpen() | line 382, 29 before folding
+    27 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::ExtractFromMap::processBulk(gr::InputSpanLike auto &, gr::OutputSpanLike auto &) | line 129, 27 before folding
+    26 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::settingsChanged(const gr::property_map &, const gr::property_map &) | line 361, 26 before folding
+    25 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::start() | line 93, 0 before folding
+    24 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getValuesBulk(std::uint32_t *, std::uint32_t, std::uint32_t, std::uint32_t, RatioModeType, std::int16_t *) | line 730, 24 before folding
+    20 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureDigitalPorts(const bool) | line 1045, 20 before folding
+    18 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::applyArmTags(gr::InputSpanLike auto &) | line 849, 18 before folding
+    16 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp opencmw::client::cmwlight::DirectoryLightClient::lookup(const std::string_view, const bool) | line 60, 7 before folding
+    15 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::start() | line 51, 15 before folding
+    15 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::findEdges(TValues &&, float, float, bool, std::optional<bool> &) | line 56, 15 before folding
+    13 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::request(Command) | line 807, 11 before folding
+    11 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::runStreaming(std::uint32_t *, TimeUnitsType, std::uint32_t, std::uint32_t, std::int16_t, std::uint32_t, RatioModeType, std::uint32_t) | line 573, 11 before folding
+    10 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::setChannel(const std::size_t, ChannelConfig) | line 953, 9 before folding
+    10 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::onDevice(std::string_view, TBody &&) | line 780, 5 before folding
+    9 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::startAcquisition() | line 951, 9 before folding
+    9 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::getUnitInfo(std::int8_t *, std::int16_t, std::int16_t *, PICO_INFO) | line 449, 9 before folding
+    9 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::sampleValue(const SimulatedDevice &, int, std::uint64_t, std::uint64_t, double) | line 849, 9 before folding
+    9 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::benchVolts(std::size_t, std::size_t, double) | line 41, 9 before folding
+    8 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::isReady(std::int16_t *) | line 692, 8 before folding
+    7 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::fillCaptureAxis(std::span<TSample>, std::size_t, float) | line 87, 7 before folding
+    7 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitRegistry::findOrOpen(std::string_view) | line 437, 7 before folding
+    7 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::convertSampleRateToTimeInterval(const float) | line 177, 7 before folding
+    7 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setGenerator(std::string_view, SimulatedGenerator) | line 803, 7 before folding
+    6 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::disableChannelsNotAcquired() | line 1099, 6 before folding
+    6 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitHold::release() | line 489, 6 before folding
+    6 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::nearestTimebase(const TimebaseLayout &, float) | line 147, 6 before folding
+    6 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::captureTimestamps(std::uint32_t, std::uint32_t, std::span<std::uint64_t>) | line 716, 6 before folding
+    5 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::processBulk(gr::OutputSpanLike auto &) | line 103, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::backlogAction(double, std::optional<double>) | line 107, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setDigitalPorts(int16_t, int16_t) | line 186, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setDigitalPorts(int16_t, int16_t) | line 211, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setTriggerDigitalPort(uint, TriggerDirection) | line 221, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::callHandler(const THandler &, TArgs &&...) | line 507, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::toArbitraryWaveform(std::span<const float>, float, float, std::int16_t, std::int16_t) | line 38, 5 before folding
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::enumerateUnits(std::int16_t *, std::int8_t *, std::int16_t *) | line 338, 5 before folding
+    4 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::percentEncode(const std::string_view &) | line 148, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::applyActualSampleRate() | line 1081, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::findAnalogTriggers(std::size_t, std::span<TSample>, std::optional<bool> &) | line 1213, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::publishWritten(std::span<TOutSpan>, gr::OutputSpanLike auto &, const WrittenOutputs &, std::size_t) | line 449, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setTriggerDigitalPort(uint, TriggerDirection) | line 196, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::acquires(const SimulatedDevice &, int) | line 833, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnitProgress(std::int16_t *, std::int16_t *) | line 380, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setChannel(ChannelType, std::int16_t, CouplingType, RangeType, float) | line 510, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setDataBuffer(ChannelType, std::int16_t *, std::int32_t, std::uint32_t, RatioModeType) | line 525, 4 before folding
+    4 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::addPair(Pair) | line 197, 4 before folding
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::connect(detail::Connection &) | line 305, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::ChannelConversion::to(std::int16_t) | line 187, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::findDigitalTriggers(uint, std::span<std::uint16_t>, std::optional<bool> &) | line 1224, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertToCoupling(Coupling) | line 73, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::StreamingAcquisitionContext::stop() | line 593, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::TriggeredAcquisitionContext::stop() | line 813, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::actualSampleRate() | line 1278, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::completedCaptures(const SimulatedDevice &) | line 821, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnit(const std::string &) | line 355, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openUnitAsync(std::int16_t *, const std::string &) | line 368, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setNoOfCaptures(std::uint32_t) | line 486, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::unusedSimulatedSerial() | line 301, 3 before folding
+    3 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::store(const Pending &, double, double, bool, std::size_t, MatcherResult &) | line 271, 3 before folding
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CMWLightClient::findConnection(const URI<> &) | line 322, 2 before folding
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::createClientId() | line 180, 2 before folding
+    2 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::getHostName() | line 129, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::channelToTagMap(std::size_t, float) | line 1144, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::getChannelSetting(const std::vector<P> &, std::size_t, const std::type_identity_t<P> &) | line 1137, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertToCoupling(Coupling) | line 70, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnit(const std::string &) | line 101, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::openUnitAsync(std::int16_t *, const std::string &) | line 110, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 140, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertToCoupling(Coupling) | line 78, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnit(const std::string &) | line 109, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::openUnitAsync(std::int16_t *, const std::string &) | line 117, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 147, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertToCoupling(Coupling) | line 93, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnit(const std::string &) | line 123, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::openUnitAsync(std::int16_t *, const std::string &) | line 131, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 161, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnit(const std::string &) | line 112, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::openUnitAsync(std::int16_t *, const std::string &) | line 121, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSigGenBuiltIn(int32_t, uint32_t, SignalType, double, uint32_t, SigGenTrigger) | line 160, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::disableTrigger() | line 1110, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::captureTimestamps(PICO_STATUS (*)(std::int16_t, TInfo *, std::uint32_t, std::uint32_t), std::int16_t, std::uint32_t, std::uint32_t, std::span<std::uint64_t>) | line 203, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::supportedRange(float) | line 274, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::leaveAtZeroVolts(PicoscopeUnit<TPSImpl> &) | line 62, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::settingsChanged(const gr::property_map &, const gr::property_map &) | line 115, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::memorySegments(std::uint32_t, std::int32_t *) | line 475, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::openTimebaseLayout() | line 882, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setDigitalPorts(std::int16_t, std::int16_t) | line 544, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSigGenArbitrary(std::int32_t, std::uint32_t, std::uint32_t, std::span<std::int16_t>, std::uint32_t, SigGenTrigger) | line 403, 2 before folding
+    2 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setTriggerDigitalPort(unsigned int, TriggerDirection) | line 555, 2 before folding
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::OpenCmwSource::stop() | line 95, 1 before folding
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::getGloablClientContext() | line 26, 0 before folding
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::CmwLightClientCtx::housekeeping(const timePoint) | line 914, 1 before folding
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp opencmw::client::cmwlight::detail::send(const zmq::Socket &, const int, std::string_view, auto &&) | line 243, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::WrittenOutputs::operator()(std::size_t) | line 444, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::consumeTiming(gr::InputSpanLike auto &, auto &&) | line 879, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::findChannelIdx(const ChannelName) | line 1107, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::reportDriverError(const Error &) | line 1098, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::stop() | line 347, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::Picoscope::work(std::size_t, gr::device::DeviceContext &) | line 354, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::HeldSamples::consume(std::size_t) | line 43, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::digitalWord(std::int16_t, bool) | line 121, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertTimeUnits(TimeUnits) | line 48, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::convertToThresholdDirection(TriggerDirection) | line 79, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp fair::picoscope::Picoscope3000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 148, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertTimeUnits(TimeUnits) | line 58, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::convertToThresholdDirection(TriggerDirection) | line 87, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp fair::picoscope::Picoscope4000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 155, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertSampleRateToTimebase(const float) | line 85, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertTimeUnits(TimeUnits) | line 58, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::convertToThresholdDirection(TriggerDirection) | line 102, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 169, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp fair::picoscope::Picoscope5000a::timebaseLayout(DeviceResolutionType) | line 74, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertTimeUnits(TimeUnits) | line 55, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::convertToThresholdDirection(TriggerDirection) | line 84, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp fair::picoscope::Picoscope6000::setSigGenArbitrary(int32_t, uint32_t, uint32_t, std::span<int16_t>, uint32_t, SigGenTrigger) | line 168, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::Error::getDescription() | line 56, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::Error::getError() | line 55, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::GeneratorSetting::applyTo(TDriver &) | line 330, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::applyPendingGenerator() | line 372, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::heldByAnother(std::string_view) | line 380, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeUnit::~PicoscopeUnit<TPSImpl>() | line 360, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureChannel(std::size_t, ChannelConfig) | line 1306, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::configureTrigger(TriggerConfig) | line 1313, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::handleError(const Error &) | line 1167, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::refreshMaxValue() | line 1074, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::restartContext(TContext &) | line 1082, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::stopAcquisition() | line 1159, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::stopContext(TContext &) | line 1092, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::~PicoscopeWrapper<TPSImpl>() | line 1138, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::UnitHold::operator=(UnitHold<TPSImpl> &&) | line 477, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::timebaseInterval(const TimebaseLayout &, std::uint32_t) | line 141, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::toWaveType(const std::array<std::pair<SignalType, TWaveType>, N> &, const SignalType) | line 193, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::toAnalogChannelRange(const float) | line 79, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp fair::picoscope::PicoscopeSignalGenerator::work(std::size_t, gr::device::DeviceContext &) | line 108, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedDevice::callCount(std::string_view) | line 252, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::enabledOnDevice(const SimulatedDevice &, int) | line 843, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::secondsPerUnit(TimeUnitsType) | line 771, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::SimulatedPicoscope::setSigGenBuiltIn(std::int32_t, std::uint32_t, SignalType, double, std::uint32_t, SigGenTrigger) | line 396, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp fair::picoscope::detail::SimulatedDevices::findOrCreate(std::string_view) | line 282, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp fair::picoscope::detail::statusToString(PICO_STATUS) | line 19, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp fair::picoscope::detail::statusToStringVerbose(PICO_STATUS) | line 221, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::StreamStartEstimate::update(std::int64_t, std::uint64_t, double) | line 301, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::slope() | line 184, 1 before folding
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::heldBackEnd(std::int64_t, std::int64_t, const HostTimeBase &, std::size_t, std::size_t) | line 310, 1 before folding
+  highest split-invariant: main 192, acquireRapidBlock 129, acquireStreaming 126, poll 113, poll 112
+  scored functions without a definition found: 62
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/opencmw/test/ProcessHelper.hpp:20 Process
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/opencmw/test/ProcessHelper.hpp:36 ~Process
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/opencmw/test/ProcessHelper.hpp:54 awaitTcpPort
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/opencmw/test/qa_OpenCmwClient.cpp:46 waitFor
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/opencmw/test/qa_OpenCmwClient.cpp:486 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/opencmw/test/qa_OpenCmwSource.cpp:120 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:103 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:129 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:154 hasPicoUsbDevice
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:173 openUnitConfirmed
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:189 probePicoscope
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:224 picoscopePresence
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:238 hasTimingReceiver
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:250 sensitiveTestsDisabled
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:256 sensitive
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:260 withoutSensitiveCases
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:273 testIfPicoscopePresent
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:291 skipWithoutTimingHardware
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:48 awaitCondition
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/PicoscopeTestHelper.hpp:85 stop
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_Picoscope.cc:215 testStreamingBasics
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_Picoscope.cc:41 levelTolerance
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_Picoscope.cc:54 promptForTestCase
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_Picoscope.cc:788 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_Picoscope.cc:88 testRapidBlockBasic
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeAPI.cc:448 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeDriverContract.cc:120 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeDriverContract.cc:34 enableFirstTwo
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeFunctions.cc:129 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopePerformanceMonitor.cc:15 createWatchdog
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopePerformanceMonitor.cc:43 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:101 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:118 failing
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:123 generatorOutputSet
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:140 driveOpen
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:42 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:422 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_PicoscopeSignalGenerator.cc:84 risingZeroCrossings
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:1007 activeSampleRate
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:109 deviceSampleCounters
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:121 counterSignal
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:131 sampleCounters
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:150 mismatchedGaps
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:173 pulseSignal
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:1770 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:1812 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:191 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:1975 main
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:224 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:255 processBulk
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:295 BlockHarness<T,
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:323 receivedError
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:330 hasSampleRateTag
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:47 pollWrapper
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:69 pollCaptures
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:86 isOverRange
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_SimulatedPicoscope.cc:97 droppedSamplesAt
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_TimingMatcher.cc:223 runAsTheBlock
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_TimingMatcher.cc:266 judge
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_TimingMatcher.cc:296 scenarios
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_TimingMatcher.cc:36 namesAndIndices
+    without a definition: /__w/gr-digitizers/gr-digitizers/blocklib/picoscope/test/qa_TimingMatcher.cc:396 main
+shape
+  live mutable locals: 25 (locals written in more than one top-level statement)
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: get: req | line 336, written in 2 statements
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: set: req | line 348, written in 2 statements
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: subscribe: sub | line 361, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: : edges | line 777, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: acquireOnce: written | line 456, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: acquireRapidBlock: fetch | line 730, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: acquireStreaming: held | line 484, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: acquireStreaming: samplesDropped | line 484, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: createDataset: ds | line 1167, written in 4 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: createDatasetDigital: ds | line 1195, written in 3 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp: setTriggerDigitalPort: pinTrig | line 196, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp: setTriggerDigitalPort: cond | line 221, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp: setTriggerDigitalPort: pinTrig | line 221, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: : acquisitionData | line 562, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp: SettingsEditor: newt | line 34, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp: getTerminalSize: size | line 182, written in 2 statements
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: : device | line 574, written in 9 statements
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: : nSamples | line 601, written in 3 statements
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: : state | line 693, written in 3 statements
+  write-only fields: 12 (fields under the source roots that no own code reads, tests included)
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp: OpenCmwSource::nameserver | line 44, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: CMWLightClient::_sourceName | line 296, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: Connection::_subscriptionIdGenerator | line 236, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: OpenSubscription::nextTry | line 212, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: OpenSubscription::updateId | line 208, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: Request::timestamp_received | line 23, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: Subscription::timestamp_received | line 29, never read
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: DirectoryLightClient::_pendingLookups | line 52, never read
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: PicoscopeUnit::generating | line 353, never read
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: ChannelSetting::coupling | line 172, never read
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: SimpleTrigger::delay | line 184, never read
+    1 | blocklib/picoscope/src/picoscope-cli.cpp: ChannelData::overrange | line 94, never read
+  nested ternaries: 1 (a ?: holding another in the same expression)
+    1 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp fair::opencmw::ExtractFromMap::processBulk(gr::InputSpanLike auto &, gr::OutputSpanLike auto &) | line 129
+  flag arguments: 5 (parameters some call fills with a literal true or false)
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp fair::picoscope::detail::digitalWord(std::int16_t, bool): invert | true at 1, false at 2 of 5 calls
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::PicoscopeWrapper<TPSImpl>(const std::string_view, bool): verbose | true at 0, false at 14 of 14 calls
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::setPaused(const bool): value | true at 1, false at 1 of 2 calls
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::startTriggeredAcquisition(float, std::size_t, std::size_t, std::size_t, const std::function<void ()> &, bool): enableDigital | true at 1, false at 0 of 7 calls
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp fair::picoscope::timingmatcher::TimingMatcher::store(const Pending &, double, double, bool, std::size_t, MatcherResult &): unconfirmed | true at 2, false at 1 of 5 calls
+  same argument everywhere: 5 (parameters every call passes the same constant)
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::PicoscopeWrapper<TPSImpl>(const std::string_view, bool): verbose | always false, at 14 calls
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::startTriggeredAcquisition(float, std::size_t, std::size_t, std::size_t, const std::function<void ()> &, bool): callback | always []{}, at 7 calls
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::PicoscopeWrapper::startTriggeredAcquisition(float, std::size_t, std::size_t, std::size_t, const std::function<void ()> &, bool): freq | always 1e6f, at 7 calls
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp fair::picoscope::detail::toWaveType(const std::array<std::pair<SignalType, TWaveType>, N> &, const SignalType): #1 | always kWaveTypes, at 4 calls
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp fair::ui_helpers::SettingsEditor::renderSetting(std::pair<int, int>, int, T &, std::string_view): #2 | always 1, at 16 calls
+  unscoped pairs: 5 (1 pairs opened and closed by hand in one function; +1 per exit or branch that could skip the closing)
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: : lock…unlock #1 | line 601, 3 exits between, opened and closed in different branches
+(3) reading volume: how much there is to read
+volume
+  tokens + comment words: 75910 (67868 tokens and 8042 comment words in 15 files; 899 comment lines)
+    14957 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp | 12733 tokens, 2224 comment words, 1092 SLOC
+    13650 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp | 11858 tokens, 1792 comment words, 1141 SLOC
+    9960 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp | 8694 tokens, 1266 comment words, 808 SLOC
+    9670 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp | 8757 tokens, 913 comment words, 835 SLOC
+    4192 | blocklib/picoscope/src/picoscope-cli.cpp | 3992 tokens, 200 comment words, 319 SLOC
+    3865 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp | 3168 tokens, 697 comment words, 255 SLOC
+    2791 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp | 2471 tokens, 320 comment words, 227 SLOC
+    2541 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp | 2489 tokens, 52 comment words, 407 SLOC
+    2497 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp | 2421 tokens, 76 comment words, 196 SLOC
+    2225 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp | 2156 tokens, 69 comment words, 183 SLOC
+    2127 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp | 2024 tokens, 103 comment words, 212 SLOC
+    2092 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp | 1996 tokens, 96 comment words, 161 SLOC
+    1974 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp | 1895 tokens, 79 comment words, 146 SLOC
+    1777 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp | 1759 tokens, 18 comment words, 146 SLOC
+    1592 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp | 1455 tokens, 137 comment words, 182 SLOC
+  SLOC: 6310 (lines holding code)
+  lines over 160 characters: 477
+    107 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp | lines in this file
+    67 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp | lines in this file
+    60 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp | lines in this file
+    54 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp | lines in this file
+    35 | blocklib/picoscope/src/picoscope-cli.cpp | lines in this file
+    24 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp | lines in this file
+    21 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp | lines in this file
+    21 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp | lines in this file
+    19 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp | lines in this file
+    19 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp | lines in this file
+    18 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp | lines in this file
+    15 | blocklib/picoscope/include/fair/picoscope/StatusMessages.hpp | lines in this file
+    9 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp | lines in this file
+    7 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp | lines in this file
+    1 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp | lines in this file
+  lines over 250 characters: 80
+    12 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp | lines in this file
+    9 | blocklib/picoscope/include/fair/picoscope/Picoscope3000a.hpp | lines in this file
+    9 | blocklib/picoscope/include/fair/picoscope/Picoscope4000a.hpp | lines in this file
+    9 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp | lines in this file
+    8 | blocklib/picoscope/include/fair/picoscope/Picoscope6000.hpp | lines in this file
+    8 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp | lines in this file
+    8 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp | lines in this file
+    7 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp | lines in this file
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp | lines in this file
+    3 | blocklib/opencmw/include/fair/opencmw/OpenCmwSource.hpp | lines in this file
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp | lines in this file
+    1 | blocklib/picoscope/src/picoscope-cli.cpp | lines in this file
+  repeated expressions: 208 (59 expressions of 8 tokens or more written 3 times or more in one file; counted beyond the first writing)
+    18 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::unexpected(Error(res)) | written 18 times
+    16 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: std::chrono::system_clock::now() | written 16 times
+    11 | blocklib/picoscope/src/picoscope-cli.cpp: std::pair{psCol++,row} | written 11 times
+    8 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: con._frames[2].data() | written 8 times
+    7 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: std::format("{}",header.id()) | written 7 times
+    6 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: output.clientRequestID=IoBuffer{clientRequestID.data(),clientRequestID.size()} | written 6 times
+    6 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: uri.path()->find('/',1) | written 6 times
+    6 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: std::ranges::to<std::vector>() | written 6 times
+    6 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: static_cast<std::size_t>(channel) | written 6 times
+    5 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: con._frames[1].data() | written 5 times
+    5 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: con._frames[2].data().data() | written 5 times
+    5 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: output.arrivalTime=std::chrono::system_clock::now() | written 5 times
+    5 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: output.serviceName=output.topic.path().value_or("/") | written 5 times
+    5 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: (*iterator).size() | written 5 times
+    5 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::chrono::steady_clock::now() | written 5 times
+    5 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp: std::pair{0,0} | written 5 times
+    5 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: std::chrono::steady_clock::now() | written 5 times
+    5 | blocklib/picoscope/src/picoscope-cli.cpp: std::chrono::high_resolution_clock::now() | written 5 times
+    4 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: [std::format("{}",header.id())] | written 4 times
+    4 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: cmd.data()[0] | written 4 times
+    4 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: opencmw::deserialise<CmwLight,ProtocolCheck::LENIENT> | written 4 times
+    4 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: &(*iterator).front() | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: getChannelSetting(signal_units.value,channelIdx,{}) | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: std::views::iota(0UZ) | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: handleError(result.error()) | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: scope._data.data()+j*segmentSize | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::declval<typename T::ChannelType>() | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::declval<typename T::RatioModeType>() | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::views::transform(&Staged<ChannelConfig>::config) | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/PicoscopeSignalGenerator.hpp: std::unexpected(Error(status)) | written 4 times
+    4 | blocklib/picoscope/include/fair/picoscope/SettingsEditor.hpp: _movement=std::pair{0,0} | written 4 times
+    4 | blocklib/picoscope/src/picoscope-cli.cpp: std::pair{col++,row} | written 4 times
+    4 | blocklib/picoscope/src/picoscope-cli.cpp: std::ranges::to<std::vector>() | written 4 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: checkHeaderInfo<CmwLight>(errorData,DeserialiserInfo{},ProtocolCheck::LENIENT) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: ctx.filters().try_emplace(key,value.value_or("")) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: detail::send(con._socket,ZMQ_SNDMORE,"failed to send context frame"sv,std::move(buffer)) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: errorData(con._frames[2].data().data(),con._frames[2].data().size()) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: opencmw::deserialise<CmwLight,ProtocolCheck::LENIENT>(errorData,error) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: output.command=mdp::Command::Notify | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: serialise<CmwLight>(buffer,ctx) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: std::make_unique<CmwLightHeaderOptions>() | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: std::to_underlying(detail::MessageType::CLIENT_REQ) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: uri.path()->substr(1,uri.path()->find('/',1)-1) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: uri.path()->substr(uri.path()->find('/',1)+1) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: ++iterator==tokens.end() | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: result.try_emplace("parserError",std::expected<std::string,std::string>(std::unexpected(std::format("incomplete field {} in endpoint {}",fieldname,endpoint)))) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: result.try_emplace(fieldname,value) | written 3 times
+    3 | blocklib/opencmw/include/fair/opencmw/cmwlight/DirectoryLightClient.hpp: std::to_address(str2.end()) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: getChannelSetting(signal_names.value,channelIdx,{}) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: static_cast<float>(_picoscope->maxValue()) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: scope._channelConfig|std::views::transform(&Staged<ChannelConfig>::config) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: scope._hold.unit->driver.driverStop() | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::get<ChannelName>(config.source) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: std::unexpected(Error{status}) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: device.state.channels.end() | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: lock(detail::SimulatedDevices::mutex()) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: static_cast<int>(TBase::kNAnalogChannels) | written 3 times
+    3 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: std::numeric_limits<std::size_t>::max() | written 3 times
+    3 | blocklib/picoscope/src/picoscope-cli.cpp: picoscope.data|std::views::filter([](const ChannelData&x){return x.channelConfig.enable;}) | written 3 times
+comments
+  restating comments: 59
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: /**  * UpdateType  */ | line 124
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // ACQ_STAMP | line 90
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // CYCLE_NAME | line 88
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // CYCLE_STAMP | line 89
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // SESSION_BODY | line 45
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // deserialise header frames[1] | line 407
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // handle connection state | line 615
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // reset back-off | line 463
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // send message header | line 721
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // send rda3 connect message | line 316
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: // send requestContext | line 733
+    1 | blocklib/opencmw/include/fair/opencmw/cmwlight/CmwLightClient.hpp: /// std::size_t | line 520
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // `channel_ids` when fetched | line 209
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // `count` each, per acquired channel | line 218
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // `data.back()` is the digital word only when it was acquired | line 804
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // and of the digital word, if acquired | line 219
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // compiled `trigger_arm` and `trigger_disarm` | line 299
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // of the stream's samples since its start | line 587
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // the `channel_ids` they were acquired with | line 223
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // the block's tags first at a shared index | line 644
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: // the held over-range flags of the first `n` samples | line 510
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: /// a the analog offset it adds before the ADC, s and o `signal_scales` and `signal_offsets` | line 1124
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope.hpp: /// edges of digital input `pin` in `samples`, see `detail::findEdges` | line 1223
+    1 | blocklib/picoscope/include/fair/picoscope/Picoscope5000a.hpp: // the block's `sample_rate` limit: 8 bit is the fastest resolution | line 71
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // [channel][capture][sample] | line 782
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // a signal generator (`PicoscopeSignalGenerator`) holds the unit | line 353
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // acquisition not yet started | line 1228
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // estimated: the pause's duration at the actual rate | line 554
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // the chunk's samples per channel up to `kStreamingChunkRateStepHz` | line 260
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // time unit of the interval | line 660
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: // with the unit's lock held | line 467
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: /// the family's fastest sampling rate [Hz]: its first timebase | line 143
+    1 | blocklib/picoscope/include/fair/picoscope/PicoscopeAPI.hpp: /// the units of a time interval per second: `interval · unit = 1 s / factor` | line 167
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: /*downSampleRatio*/ | line 573
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: /*downSampleRatioMode*/ | line 573
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // (capture · 256 + index) mod 4096 | line 132
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // `source` of a digital-port trigger | line 178
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // bench: the rapid-block sampling interval [s] | line 223
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // each capture: its pre-trigger samples, then the trigger, then its post-trigger samples, in real t | line 670
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // inverse of `sigGenFrequencyToPhase` | line 407
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // over-range bits of one capture | line 154
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: // over-range bits of one streaming callback | line 153
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: /// `benchVolts` of an analog channel at `seconds`, in counts at its range and analog offset; requir | line 863
+    1 | blocklib/picoscope/include/fair/picoscope/SimulatedPicoscope.hpp: /// an enabled analog channel, or a digital port while the digital ports are on; requires `device.mu | line 832
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp: // also in the window of another event that announces an edge | line 254
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp: // the fit disagrees with the host time: its pairs are one event period off | line 216
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp: /// `trigger_meta_info.acquisition_flags.<flag>` = true, as GR4 spells acquisition flags | line 36
+    1 | blocklib/picoscope/include/fair/picoscope/TimingMatcher.hpp: /// the time base whose sample `index` is at `ns` | line 75
+(4) naming and API consistency: devtools/naming-check
+(5) hot paths: instructions per item, binary and .wasm size: devtools/code-metrics.sh --hot-paths
+(6) compile time: not measured yet
