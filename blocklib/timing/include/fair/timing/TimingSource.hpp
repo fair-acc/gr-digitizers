@@ -558,7 +558,7 @@ tags: [
 
 } // namespace gr::timing
 
-inline auto registerTimingSource = gr::registerBlock<gr::timing::TimingSource>(gr::globalBlockRegistry());
+inline const bool kTimingSourceRegistered = gr::globalBlockRegistry().insert<gr::timing::TimingSource>().has_value();
 static_assert(gr::BlockLike<gr::timing::TimingSource>);
 static_assert(gr::HasProcessBulkFunction<gr::timing::TimingSource>);
 

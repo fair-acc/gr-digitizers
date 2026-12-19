@@ -57,7 +57,7 @@ const boost::ut::suite OpenCmwSourceTests = [] {
         expect(sched.changeStateTo(lifecycle::State::RUNNING).has_value());
         std::this_thread::sleep_for(5s);
         std::println("stopping scheduler");
-        gr::emit<message::Command::Set>(toScheduler, {{"state", std::string(magic_enum::enum_name(lifecycle::State::REQUESTED_STOP))}}, {.endpoint = block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+        gr::emit<message::Command::Set>(toScheduler, {{gr::message::key::kState, std::string(magic_enum::enum_name(lifecycle::State::REQUESTED_STOP))}}, {.endpoint = block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
         for (const auto deadline = std::chrono::steady_clock::now() + 5s; sched.state() != lifecycle::State::STOPPED && std::chrono::steady_clock::now() < deadline;) { // the stop request is a message: the sink is read once the scheduler stopped
             std::this_thread::sleep_for(10ms);
         }
@@ -104,7 +104,7 @@ const boost::ut::suite OpenCmwSourceTests = [] {
             std::this_thread::sleep_for(10ms);
         }
         std::println("stopping scheduler");
-        gr::emit<message::Command::Set>(toScheduler, {{"state", std::string(magic_enum::enum_name(lifecycle::State::REQUESTED_STOP))}}, {.endpoint = block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+        gr::emit<message::Command::Set>(toScheduler, {{gr::message::key::kState, std::string(magic_enum::enum_name(lifecycle::State::REQUESTED_STOP))}}, {.endpoint = block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
         for (const auto deadline = std::chrono::steady_clock::now() + 5s; sched.state() != lifecycle::State::STOPPED && std::chrono::steady_clock::now() < deadline;) { // the stop request is a message: the sink is read once the scheduler stopped
             std::this_thread::sleep_for(10ms);
         }

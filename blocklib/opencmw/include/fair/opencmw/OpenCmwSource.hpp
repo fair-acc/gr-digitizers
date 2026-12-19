@@ -159,6 +159,6 @@ struct ExtractFromMap : gr::Block<ExtractFromMap<T>> {
 
 } // namespace fair::opencmw
 
-inline auto registerRemoteStreamSource = ::gr::registerBlock<fair::opencmw::OpenCmwSource>(::gr::globalBlockRegistry());
+inline const bool kOpenCmwSourceRegistered = ::gr::globalBlockRegistry().insert<fair::opencmw::OpenCmwSource>().has_value();
 
 #endif // GR_DIGITIZERS_OPENCMWSOURCE_HPP

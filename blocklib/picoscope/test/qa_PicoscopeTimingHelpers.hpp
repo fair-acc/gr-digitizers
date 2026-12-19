@@ -179,7 +179,7 @@ void testStreamingWithTiming(const float kSampleRate = 1000.f, const std::chrono
     gr::MsgPortOut _toScheduler;
     expect(_toScheduler.connect(sched.msgIn).has_value()) << fatal;
     std::this_thread::sleep_for(kDuration);
-    gr::emit<gr::message::Command::Set>(_toScheduler, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+    gr::emit<gr::message::Command::Set>(_toScheduler, {{gr::message::key::kState, std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
     expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == gr::lifecycle::State::STOPPED; })) << fatal; // the stop request is a message: the sinks are read once the scheduler stopped
 
     const auto measuredRate = static_cast<double>(sinkA._nSamplesProduced) / duration<double>(kDuration).count();
@@ -366,7 +366,7 @@ void testTriggeredAcquisitionWithTiming(const float kSampleRate = 1e5f, const st
     expect(_toScheduler.connect(sched.msgIn).has_value()) << fatal;
     std::this_thread::sleep_for(kDuration);
     std::print("stopping scheduler");
-    gr::emit<gr::message::Command::Set>(_toScheduler, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+    gr::emit<gr::message::Command::Set>(_toScheduler, {{gr::message::key::kState, std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
     expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == gr::lifecycle::State::STOPPED; })) << fatal; // the stop request is a message: the sinks are read once the scheduler stopped
     std::println(", stopped");
 

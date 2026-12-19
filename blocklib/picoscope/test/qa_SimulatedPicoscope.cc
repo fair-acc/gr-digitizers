@@ -322,7 +322,10 @@ struct BlockHarness : RunningGraph<> {
 /// consumes the messages `port` holds: `true` if one is an error from `endpoint` (a bare function name, as GR4's blocks give it) whose text contains `text`
 [[nodiscard]] bool receivedError(gr::MsgPortIn& port, std::string_view endpoint, std::string_view text) {
     auto       messages = port.streamReader().get(port.streamReader().available());
-    const bool found    = std::ranges::any_of(messages, [&](const gr::Message& message) { return !message.data.has_value() && message.endpoint == endpoint && message.data.error().message.contains(text); });
+    const bool found    = std::ranges::any_of(messages, [&](const gr::Message& message) {
+        const auto payload = gr::message::data(message);
+        return !payload.has_value() && gr::message::endpoint(message) == endpoint && payload.error().message.contains(text);
+    });
     std::ignore         = messages.consume(messages.size());
     return found;
 }
@@ -749,8 +752,8 @@ const boost::ut::suite<"simulated driver: Picoscope block lifecycle"> lifecycleT
         std::vector<std::string> bufferWarnings;
         auto                     messages = fromScheduler.streamReader().get(fromScheduler.streamReader().available());
         for (const auto& message : messages) {
-            if (!message.data.has_value() && message.data.error().message.contains("the hold-back and a driver chunk need")) {
-                bufferWarnings.push_back(message.data.error().message);
+            if (const auto payload = gr::message::data(message); !payload.has_value() && payload.error().message.contains("the hold-back and a driver chunk need")) {
+                bufferWarnings.push_back(payload.error().message);
             }
         }
         std::ignore         = messages.consume(messages.size());
