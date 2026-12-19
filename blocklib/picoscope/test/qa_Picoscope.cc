@@ -773,7 +773,7 @@ const boost::ut::suite PicoscopeTests = [] {
         // gr::sendMessage<gr::message::Command::Set>(_toScheduler, sched.unique_name, gr::block::property::kLifeCycleState, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::RUNNING))}}, "test");
         std::this_thread::sleep_for(kTestDuration);
         std::println("stopping scheduler");
-        gr::emit<gr::message::Command::Set>(toScheduler, {{"state", std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
+        gr::emit<gr::message::Command::Set>(toScheduler, {{gr::message::key::kState, std::string(magic_enum::enum_name(gr::lifecycle::State::REQUESTED_STOP))}}, {.endpoint = gr::block::property::kLifeCycleState, .serviceName = sched.unique_name, .clientRequestID = "test"});
         expect(awaitCondition(std::chrono::seconds(5), [&] { return sched.state() == gr::lifecycle::State::STOPPED; })) << fatal; // the sinks are read once the scheduler stopped
 
         expect(ge(sinkA._nSamplesProduced, 1UZ));
