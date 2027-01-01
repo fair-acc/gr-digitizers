@@ -20,7 +20,10 @@ if(NOT EMSCRIPTEN)
   option(ENABLE_OPENCMW "Enable OpenCmw support" ON)
 endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES ".*Clang") # set default C++ STL to Clang's libc++ when using Clang
+if(CMAKE_CXX_COMPILER MATCHES "acpp")
+  message(STATUS "AdaptiveCpp: keeps libstdc++, as GR4 does")
+  add_compile_options(-fcolor-diagnostics)
+elseif(CMAKE_CXX_COMPILER_ID MATCHES ".*Clang") # set default C++ STL to Clang's libc++ when using Clang
   add_compile_options(-stdlib=libc++ -fcolor-diagnostics)
   set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -stdlib=libc++ -lc++")
   set(CLANG true)
@@ -39,7 +42,7 @@ if(NOT gnuradio4_FOUND)
   FetchContent_Declare(
     gnuradio4
     GIT_REPOSITORY https://github.com/fair-acc/gnuradio4.git
-    GIT_TAG 3ea96ab7e6d78fd9015c39e310229a50e9bb4c6d # main as of 2026-12-18
+    GIT_TAG 6f651b9ddbe6b9fec5d6bda296dcc291f369853f # main as of 2027-01-01
     EXCLUDE_FROM_ALL)
   list(APPEND GR_DIGITIZER_FETCH_CONTENT_LIST gnuradio4)
 endif()
@@ -57,7 +60,7 @@ if(ENABLE_OPENCMW)
   FetchContent_Declare(
     opencmw-cpp
     GIT_REPOSITORY https://github.com/fair-acc/opencmw-cpp.git
-    GIT_TAG 07f3d9e5b2ff58b06afdaaaa105d2bc1d9c12841 # latest as of 2026-12-17
+    GIT_TAG a6182d693bb77258170b9ba04c52ad2211428d46 # latest as of 2027-01-01
     EXCLUDE_FROM_ALL)
   list(APPEND GR_DIGITIZER_FETCH_CONTENT_LIST "opencmw-cpp")
 endif()
